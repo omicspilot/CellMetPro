@@ -63,6 +63,10 @@ produced by earlier versions should be regenerated.
   (`--no-consistency` to opt out) and plots Cohen's d.
 - t-tests are Welch's (unequal variances).
 - `CompassConfig.cache_max_fluxes` / `precompute_gpr` are deprecated no-ops.
+- **Default LP solver is HiGHS** (`CompassConfig.solver="auto"`: HiGHS if
+  installed, else GLPK). `highspy`, `osqp` and `optlang>=1.8` are now
+  dependencies. Scores are identical to GLPK; ~8x faster on genome-scale
+  models (Mouse-GEM: 0.3 s vs 2.4 s per LP).
 
 ### Added
 
@@ -79,6 +83,11 @@ produced by earlier versions should be regenerated.
 - `map_gene_ids` / `load_gene_map` and CLI `run --gene-map` to translate
   expression gene IDs (e.g. human -> mouse orthologs); warning when gene
   matches differ from the model only in letter case (likely species mismatch).
+- `run --solver {auto,highs,glpk,cplex,gurobi}`; the solver used is recorded
+  in `config.json` and the result config.
+- Optional reaction selection to cut run time (`CompassConfig.select_subsystems`
+  / `select_reactions`, CLI `run --subsystems` / `--reactions-file`); the LP
+  still uses the whole model, default remains all reactions.
 - GO: `load_go_obo` / `GODag` and CLI `pathway --go-obo` propagate annotations
   to ancestor terms (true-path rule); GO annotations matched to model genes via
   `id` / `name` / annotations (`gene_id_source`), with a match-rate warning.

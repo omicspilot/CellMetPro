@@ -217,6 +217,43 @@ class TestCLI:
         with open(output_dir / "config.json") as f:
             assert json.load(f)["gene_map"] == str(gene_map)
 
+    def test_run_solver_choice_recorded(self, tmp_h5ad, tmp_model_json, tmp_path):
+        """--solver is honoured and the solver used is written to config.json."""
+        from cellmetpro.cli import main
+
+        output_dir = tmp_path / "glpk"
+        args = ["run", str(tmp_h5ad), "-m", str(tmp_model_json), "-o"]
+        assert main([*args, str(output_dir), "--solver", "glpk"]) == 0
+        with open(output_dir / "config.json") as f:
+            assert json.load(f)["solver"] == "glpk"
+
+        assert main([*args, str(tmp_path / "bad"), "--solver", "nonsense"]) == 1
+
+    def test_run_reactions_file(self, tmp_h5ad, tmp_model_json, tmp_path):
+        """--reactions-file limits the scored reactions."""
+        import pandas as pd
+
+        from cellmetpro.cli import main
+
+        rxn_file = tmp_path / "rxns.txt"
+        rxn_file.write_text("# reactions to score\nR1\nR3\n")
+        output_dir = tmp_path / "sel"
+        result = main(
+            [
+                "run",
+                str(tmp_h5ad),
+                "-m",
+                str(tmp_model_json),
+                "-o",
+                str(output_dir),
+                "--reactions-file",
+                str(rxn_file),
+            ]
+        )
+        assert result == 0
+        scores = pd.read_csv(output_dir / "reaction_scores.csv", index_col=0)
+        assert set(scores.index) == {"R1", "R3"}
+
     def test_run_with_unmatched_gene_map_fails(
         self, tmp_h5ad, tmp_model_json, tmp_path
     ):

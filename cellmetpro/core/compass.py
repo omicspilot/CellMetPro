@@ -35,7 +35,7 @@ import re
 import warnings
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
@@ -90,7 +90,17 @@ class CompassConfig:
     n_processes : int
         Number of parallel processes for computation.
     solver : str
-        LP solver passed to COBRApy ('glpk', 'cplex', 'gurobi', ...).
+        LP solver: ``"auto"`` (default: HiGHS if installed, else GLPK),
+        ``"highs"`` (alias of optlang's ``"hybrid"`` interface), ``"glpk"``,
+        ``"cplex"``, ``"gurobi"``, ... Results are solver-independent; HiGHS
+        is ~8x faster than GLPK on genome-scale models.
+    select_subsystems : list of str, optional
+        Score only reactions in these subsystems (case-insensitive). The LP
+        still uses the whole model; this only reduces the number of LPs.
+        Default: score every reaction (reference COMPASS behaviour).
+    select_reactions : list of str, optional
+        Score only these reaction IDs (combined with ``select_subsystems``
+        as a union).
     gene_id_source : str
         Model gene field matched against expression gene names: 'id', 'name',
         an annotation key (e.g. 'hgnc.symbol', 'ncbigene', 'ensembl'), or
@@ -113,8 +123,10 @@ class CompassConfig:
     lambda_penalty: float = 0.0
     n_neighbors: int = 30
     n_processes: int = 1
-    solver: str = "glpk"
+    solver: str = "auto"
     gene_id_source: str = "auto"
+    select_subsystems: list[str] | None = None
+    select_reactions: list[str] | None = None
     batch_size: int = 100
     cache_max_fluxes: bool = True
     precompute_gpr: bool = True
@@ -131,6 +143,56 @@ class CompassConfig:
             raise ValueError(
                 f"exchange_limit must be positive, got {self.exchange_limit}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Solver selection
+# ---------------------------------------------------------------------------
+
+# cobra/optlang interface name -> key in optlang.available_solvers
+SOLVER_BACKENDS = {
+    "hybrid": "HIGHS",  # HiGHS for LPs (optlang also needs osqp for this interface)
+    "glpk": "GLPK",
+    "cplex": "CPLEX",
+    "gurobi": "GUROBI",
+    "mosek": "MOSEK",
+    "scipy": "SCIPY",
+}
+SOLVER_ALIASES = {"highs": "hybrid", "highspy": "hybrid"}
+AUTO_SOLVER_ORDER = ("hybrid", "glpk")
+
+
+def resolve_solver(name: str) -> str:
+    """Translate a solver choice into an installed cobra solver interface.
+
+    ``"auto"`` picks the first available of HiGHS and GLPK. An explicit
+    choice must be installed, otherwise a ``ValueError`` lists the options.
+    """
+    import optlang
+
+    available = {
+        interface
+        for interface, key in SOLVER_BACKENDS.items()
+        if optlang.available_solvers.get(key)
+    }
+    choice = name.lower()
+    if choice == "auto":
+        for interface in AUTO_SOLVER_ORDER:
+            if interface in available:
+                if interface != "hybrid":
+                    logger.warning(
+                        "HiGHS not available (pip install highspy osqp); using "
+                        "GLPK, which is ~8x slower on genome-scale models"
+                    )
+                return interface
+        raise ValueError("No LP solver available: install highspy and osqp")
+    choice = SOLVER_ALIASES.get(choice, choice)
+    if choice not in available:
+        raise ValueError(
+            f"Solver '{name}' is not installed. Available: "
+            f"{sorted(available) or 'none'} (use 'auto', 'highs' or 'glpk')"
+        )
+    return choice
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +575,7 @@ class CompassScorer:
                 stacklevel=2,
             )
 
+        self.solver: str = resolve_solver(self.config.solver)
         self.model = self._prepare_model(model)
         self.gene_expression = self._process_expression_input(gene_expression)
         self._validate_expression_scale()
@@ -622,7 +685,7 @@ class CompassScorer:
     def _prepare_model(self, model: cobra.Model) -> cobra.Model:
         """Copy the model, set the solver and clamp exchange bounds."""
         prepared = model.copy()
-        prepared.solver = self.config.solver
+        prepared.solver = self.solver
         limit = self.config.exchange_limit
         for rxn in prepared.boundary:
             rxn.bounds = (max(rxn.lower_bound, -limit), min(rxn.upper_bound, limit))
@@ -809,13 +872,54 @@ class CompassScorer:
     # -- optimization -------------------------------------------------------
 
     def _reaction_directions(self) -> list[Direction]:
-        """Directions of all internal (non-boundary) reactions."""
+        """Directions of the internal (non-boundary) reactions to score.
+
+        All of them by default; restricted by ``select_subsystems`` /
+        ``select_reactions`` when set.
+        """
+        selected = self._selected_reactions()
         return [
             d
             for rxn in self.model.reactions
-            if not rxn.boundary
+            if not rxn.boundary and (selected is None or rxn.id in selected)
             for d in reaction_directions(rxn)
         ]
+
+    def _selected_reactions(self) -> set[str] | None:
+        """Reaction IDs chosen by the config, or None to score everything."""
+        subsystems = self.config.select_subsystems
+        reactions = self.config.select_reactions
+        if not subsystems and not reactions:
+            return None
+        selected: set[str] = set()
+        if subsystems:
+            wanted = {s.strip().lower() for s in subsystems}
+            selected |= {
+                rxn.id
+                for rxn in self.model.reactions
+                if (rxn.subsystem or "").strip().lower() in wanted
+            }
+            found = {
+                (rxn.subsystem or "").strip().lower() for rxn in self.model.reactions
+            }
+            unknown = sorted(wanted - found)
+            if unknown:
+                warnings.warn(
+                    f"Subsystems not in the model: {unknown}", UserWarning, stacklevel=3
+                )
+        if reactions:
+            missing = sorted(set(reactions) - {r.id for r in self.model.reactions})
+            if missing:
+                warnings.warn(
+                    f"Reactions not in the model: {missing[:10]}",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            selected |= set(reactions) - set(missing)
+        if not selected:
+            raise ValueError("select_subsystems / select_reactions match no reaction")
+        logger.info(f"Scoring {len(selected)} selected reactions")
+        return selected
 
     def _exchange_directions(
         self,
@@ -957,7 +1061,7 @@ class CompassScorer:
                 executor.submit(
                     _score_batch_worker,
                     model_json,
-                    self.config.solver,
+                    self.solver,
                     {cell: penalties[cell].to_dict() for cell in batch},
                     directions,
                     max_fluxes,
@@ -1058,7 +1162,7 @@ class CompassScorer:
             reaction_scores=scores,
             uptake_scores=uptake,
             secretion_scores=secretion,
-            config=self.config,
+            config=replace(self.config, solver=self.solver),  # record the solver used
         )
 
 

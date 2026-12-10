@@ -250,3 +250,86 @@ class TestGeneIdentifiers:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             scorer_for(model, same)
+
+
+class TestSolverSelection:
+    def test_auto_prefers_highs(self, monkeypatch):
+        import optlang
+
+        from cellmetpro.core.compass import resolve_solver
+
+        monkeypatch.setitem(optlang.available_solvers, "HIGHS", True)
+        assert resolve_solver("auto") == "hybrid"
+        assert resolve_solver("highs") == "hybrid"
+        assert resolve_solver("GLPK") == "glpk"
+
+    def test_auto_falls_back_to_glpk(self, monkeypatch, caplog):
+        import optlang
+
+        from cellmetpro.core.compass import resolve_solver
+
+        monkeypatch.setitem(optlang.available_solvers, "HIGHS", False)
+        assert resolve_solver("auto") == "glpk"
+        assert "HiGHS not available" in caplog.text
+
+    def test_unavailable_solver_rejected(self, monkeypatch):
+        import optlang
+
+        from cellmetpro.core.compass import resolve_solver
+
+        monkeypatch.setitem(optlang.available_solvers, "CPLEX", False)
+        with pytest.raises(ValueError, match="not installed"):
+            resolve_solver("cplex")
+        with pytest.raises(ValueError, match="not installed"):
+            resolve_solver("nonsense")
+
+    @pytest.mark.parametrize("solver", ["glpk", "highs"])
+    def test_scores_do_not_depend_on_solver(self, simple_model, expr, solver):
+        import optlang
+
+        if solver == "highs" and not optlang.available_solvers.get("HIGHS"):
+            pytest.skip("HiGHS not installed")
+        scorer = scorer_for(simple_model, expr, solver=solver)
+        scores = scorer.optimize_reactions()
+        p = scorer.compute_reaction_penalties()
+        expected = BETA_FLUX * (p.loc["EX_A", "c1"] + p.loc["R3", "c1"] + 1.0)
+        assert scores.loc["R3", "c1"] == pytest.approx(expected, rel=1e-6)
+
+    def test_result_records_resolved_solver(self, simple_model, expr):
+        scorer = scorer_for(simple_model, expr, solver="glpk")
+        assert scorer.score().config.solver == "glpk"
+
+
+class TestReactionSelection:
+    @pytest.fixture
+    def model(self, simple_model):
+        simple_model.reactions.R1.subsystem = "Glycolysis"
+        simple_model.reactions.R2.subsystem = "Glycolysis"
+        simple_model.reactions.R3.subsystem = "Shunt"
+        return simple_model
+
+    def test_default_scores_everything(self, model, expr):
+        scores = scorer_for(model, expr).optimize_reactions()
+        assert {"R1", "R2", "R3"} <= set(scores.index)
+
+    def test_select_subsystems(self, model, expr):
+        scores = scorer_for(
+            model, expr, select_subsystems=["glycolysis"]
+        ).optimize_reactions()
+        assert set(scores.index) == {"R1", "R2"}
+
+    def test_select_reactions_union(self, model, expr):
+        scores = scorer_for(
+            model, expr, select_subsystems=["Shunt"], select_reactions=["R1"]
+        ).optimize_reactions()
+        assert set(scores.index) == {"R1", "R3"}
+
+    def test_selection_does_not_change_scores(self, model, expr):
+        full = scorer_for(model, expr).optimize_reactions()
+        part = scorer_for(model, expr, select_reactions=["R3"]).optimize_reactions()
+        assert part.loc["R3", "c1"] == pytest.approx(full.loc["R3", "c1"])
+
+    def test_unknown_names_warn_and_empty_selection_raises(self, model, expr):
+        with pytest.warns(UserWarning, match="Subsystems not in the model"):
+            with pytest.raises(ValueError, match="match no reaction"):
+                scorer_for(model, expr, select_subsystems=["TCA"]).optimize_reactions()

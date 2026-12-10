@@ -201,6 +201,29 @@ Examples:
 
     # Performance options
     run_parser.add_argument(
+        "--solver",
+        type=str,
+        default="auto",
+        help="LP solver: auto (default: HiGHS if installed, else GLPK), highs, "
+        "glpk, cplex or gurobi. Scores do not depend on the solver; HiGHS is "
+        "~8x faster than GLPK",
+    )
+    run_parser.add_argument(
+        "--subsystems",
+        nargs="+",
+        default=None,
+        metavar="NAME",
+        help="Score only reactions of these subsystems (quote names with "
+        "spaces). Fewer LPs, same algorithm; default: all reactions",
+    )
+    run_parser.add_argument(
+        "--reactions-file",
+        type=Path,
+        default=None,
+        help="Text file with reaction IDs to score (one per line); combined "
+        "with --subsystems",
+    )
+    run_parser.add_argument(
         "-j",
         "--n-processes",
         type=int,
@@ -738,6 +761,14 @@ def run_analysis(args: argparse.Namespace) -> int:
         f"{len(model.metabolites)} metabolites, {len(model.genes)} genes)"
     )
 
+    select_reactions = None
+    if args.reactions_file is not None:
+        select_reactions = [
+            line.strip()
+            for line in args.reactions_file.read_text().splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+
     # Configure COMPASS
     config = CompassConfig(
         beta=args.beta,
@@ -746,6 +777,9 @@ def run_analysis(args: argparse.Namespace) -> int:
         n_processes=args.n_processes,
         batch_size=args.batch_size,
         gene_id_source=args.gene_id_source,
+        solver=args.solver,
+        select_subsystems=args.subsystems,
+        select_reactions=select_reactions,
         show_progress=not args.no_progress,
     )
 
@@ -765,8 +799,13 @@ def run_analysis(args: argparse.Namespace) -> int:
 
     # Run COMPASS
     logger.info("Running COMPASS algorithm...")
-    scorer = CompassScorer(model, expression_df, config)
-    result = scorer.score(compute_exchange=args.compute_exchange)
+    try:
+        scorer = CompassScorer(model, expression_df, config)
+        logger.info(f"LP solver: {scorer.solver}")
+        result = scorer.score(compute_exchange=args.compute_exchange)
+    except ValueError as exc:  # unavailable solver, empty selection, bad input
+        logger.error(str(exc))
+        return 1
 
     # Unpool results if microclustering was used
     if microcluster_result is not None:
@@ -834,6 +873,11 @@ def run_analysis(args: argparse.Namespace) -> int:
         "batch_size": config.batch_size,
         "exchange_limit": config.exchange_limit,
         "gene_id_source": scorer.gene_id_source,
+        "solver": scorer.solver,
+        "select_subsystems": args.subsystems,
+        "select_reactions_file": (
+            str(args.reactions_file) if args.reactions_file else None
+        ),
         "gene_map": str(args.gene_map) if args.gene_map else None,
         "microcluster": args.microcluster,
         "cells_per_cluster": args.cells_per_cluster if args.microcluster else None,

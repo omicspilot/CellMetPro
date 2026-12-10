@@ -347,7 +347,12 @@ The algorithm (following the reference implementation):
    expression**. Blocked directions are NaN. For statistics, use
    consistencies `-log(score + 1)` (`compute_reaction_consistencies`).
 
-Each LP solve is expensive on genome-scale models: use `--microcluster` for
+Each LP solve is expensive on genome-scale models. The default solver is
+HiGHS (about 0.3 s per LP on Mouse-GEM, roughly 1 h per cell on one core;
+GLPK, CPLEX or Gurobi can be chosen with `--solver`). To cut run time, score
+only some pathways (`--subsystems "Glycolysis / Gluconeogenesis"` or
+`--reactions-file`; the whole model still constrains each LP), and use
+`--microcluster` for
 real datasets, and test differential activity per microcluster
 (`differential --microclusters`) rather than per cell. When cells come from
 several donors or animals, test per sample instead

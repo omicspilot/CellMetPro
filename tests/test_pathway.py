@@ -614,3 +614,254 @@ class TestCreateGOAnnotationsEdgeCases:
 
         # Depending on implementation, may have 2 rows or deduplicated to 1
         assert len(df) >= 1
+
+
+def test_reverse_direction_ids_map_to_reaction_subsystem_and_genes():
+    """COMPASS '<id>_neg' rows belong to the reaction's subsystem and GO terms."""
+    import cobra
+    import numpy as np
+    import pandas as pd
+
+    from cellmetpro.analysis.pathway import GOEnrichmentAnalyzer, PathwayAnalyzer
+
+    model = cobra.Model("m")
+    rxn = cobra.Reaction("R1", lower_bound=-1000)
+    rxn.subsystem = "Glycolysis"
+    rxn.gene_reaction_rule = "g1"
+    model.add_reactions([rxn])
+
+    scores = pd.DataFrame(
+        [[1.0, 3.0], [np.nan, 5.0]], index=["R1", "R1_neg"], columns=["c1", "c2"]
+    )
+    analyzer = PathwayAnalyzer(scores, model)
+    assert set(analyzer.get_pathway_mapping()["Glycolysis"]) == {"R1", "R1_neg"}
+
+    # NaN (blocked direction) is ignored by aggregation, not propagated
+    agg = analyzer.aggregate("mean")
+    assert agg.loc["Glycolysis", "c1"] == 1.0
+    assert agg.loc["Glycolysis", "c2"] == 4.0
+
+    go_df = pd.DataFrame(
+        {"gene_id": ["g1"], "go_term": ["GO:1"], "go_name": ["x"], "namespace": ["BP"]}
+    )
+    go = GOEnrichmentAnalyzer(model, go_df)
+    assert go.get_reaction_go_terms("R1_neg") == {"GO:1"}
+
+
+def test_go_enrichment_terms_without_hits_count_for_fdr():
+    """Terms with no significant reaction are tests too (affect BH), not skipped."""
+    import cobra
+    import pandas as pd
+
+    from cellmetpro.analysis._multitest import adjust_pvalues
+    from cellmetpro.analysis.pathway import GOEnrichmentAnalyzer
+
+    model = cobra.Model("m")
+    rows = []
+    for i in range(12):
+        rxn = cobra.Reaction(f"R{i}")
+        rxn.gene_reaction_rule = f"g{i}"
+        model.add_reactions([rxn])
+        term = "GO:hit" if i < 4 else f"GO:other{i % 2}"
+        rows.append(
+            {"gene_id": f"g{i}", "go_term": term, "go_name": "", "namespace": "BP"}
+        )
+    go = GOEnrichmentAnalyzer(model, pd.DataFrame(rows))
+
+    result = go.enrich_reactions({"R0", "R1", "R2"}, min_genes=1)
+
+    assert list(result["go_term"]) == ["GO:hit"]  # a == 0 terms not reported
+    # ... but they were counted: 3 tests with p = (p_hit, 1, 1)
+    expected = adjust_pvalues([result["pvalue"].iloc[0], 1.0, 1.0])[0]
+    assert result["padj"].iloc[0] == expected
+
+
+def test_enrichment_direction_filter():
+    import pandas as pd
+
+    from cellmetpro.analysis.pathway import _significant_mask
+
+    diff = pd.DataFrame(
+        {
+            "reaction": ["R1", "R2", "R3"],
+            "padj_bh": [0.01, 0.01, 0.5],
+            "cohens_d": [1.0, -1.0, 2.0],
+        }
+    )
+    assert _significant_mask(diff, "padj_bh", 0.05, "up").tolist() == [
+        True,
+        False,
+        False,
+    ]
+    assert _significant_mask(diff, "padj_bh", 0.05, "down").tolist() == [
+        False,
+        True,
+        False,
+    ]
+    assert _significant_mask(diff, "padj_bh", 0.05, "both").tolist() == [
+        True,
+        True,
+        False,
+    ]
+
+
+# =============================================================================
+# GO ontology propagation and identifier matching
+# =============================================================================
+
+OBO = """format-version: 1.2
+
+[Term]
+id: GO:0000001
+name: metabolic process
+namespace: biological_process
+
+[Term]
+id: GO:0000002
+name: carbohydrate metabolic process
+namespace: biological_process
+alt_id: GO:0009999
+is_a: GO:0000001 ! metabolic process
+
+[Term]
+id: GO:0000003
+name: glycolytic process
+namespace: biological_process
+is_a: GO:0000002 ! carbohydrate metabolic process
+relationship: part_of GO:0000004 ! energy pathway
+relationship: regulates GO:0000005 ! not propagated
+
+[Term]
+id: GO:0000004
+name: energy pathway
+namespace: biological_process
+
+[Term]
+id: GO:0000005
+name: regulated thing
+namespace: biological_process
+
+[Term]
+id: GO:0000006
+name: old term
+namespace: biological_process
+is_obsolete: true
+
+[Typedef]
+id: part_of
+name: part of
+"""
+
+
+@pytest.fixture
+def go_dag(tmp_path):
+    from cellmetpro.analysis.pathway import load_go_obo
+
+    path = tmp_path / "mini.obo"
+    path.write_text(OBO)
+    return load_go_obo(path)
+
+
+def test_load_go_obo(go_dag):
+    assert go_dag.names["GO:0000003"] == "glycolytic process"
+    assert go_dag.namespaces["GO:0000003"] == "BP"
+    assert "GO:0000006" not in go_dag.parents  # obsolete
+    assert go_dag.alt_ids["GO:0009999"] == "GO:0000002"
+    # is_a and part_of propagate; other relations do not
+    assert go_dag.ancestors("GO:0000003") == {"GO:0000002", "GO:0000001", "GO:0000004"}
+
+
+@pytest.mark.filterwarnings("ignore:GO annotations matched")
+def test_annotations_propagate_to_ancestors(model_with_subsystems, go_dag):
+    go_df = pd.DataFrame(
+        {
+            "gene_id": ["gene1", "gene2"],
+            "go_term": ["GO:0000003", "GO:0009999"],  # gene2 via alt_id
+            "go_name": ["", ""],
+            "namespace": ["BP", "BP"],
+        }
+    )
+    plain = GOEnrichmentAnalyzer(model_with_subsystems, go_df)
+    assert "GO:0000001" not in plain.get_reaction_go_terms("R1")
+
+    analyzer = GOEnrichmentAnalyzer(model_with_subsystems, go_df, go_dag=go_dag)
+    assert analyzer.get_reaction_go_terms("R1") == {
+        "GO:0000003",
+        "GO:0000002",
+        "GO:0000001",
+        "GO:0000004",
+    }
+    assert analyzer.get_reaction_go_terms("R2") == {"GO:0000002", "GO:0000001"}
+
+    result = analyzer.enrich_reactions({"R1", "R2"}, min_genes=1, namespace="BP")
+    parent = result.set_index("go_term").loc["GO:0000001"]
+    assert parent["n_sig_in_term"] == 2  # counted although never annotated directly
+    assert parent["go_name"] == "metabolic process"
+
+
+def test_go_matches_model_genes_by_name():
+    """GAF symbols are matched to model genes whose IDs are Ensembl."""
+    model = cobra.Model("ens")
+    for i in range(3):
+        rxn = cobra.Reaction(f"R{i}")
+        rxn.gene_reaction_rule = f"ENSG{i}"
+        model.add_reactions([rxn])
+    for gene in model.genes:
+        gene.name = f"Sym{gene.id[-1]}"
+    go_df = pd.DataFrame(
+        {
+            "gene_id": ["SYM0", "SYM1", "SYM2"],  # case differs: still matched
+            "go_term": ["GO:a", "GO:a", "GO:b"],
+            "go_name": "",
+            "namespace": "BP",
+        }
+    )
+    analyzer = GOEnrichmentAnalyzer(model, go_df)
+    assert analyzer.gene_id_source == "name"
+    assert analyzer.get_reaction_go_terms("R0") == {"GO:a"}
+
+
+def test_go_low_match_rate_warns(model_with_subsystems):
+    go_df = pd.DataFrame(
+        {
+            "gene_id": ["unrelated"],
+            "go_term": ["GO:a"],
+            "go_name": "",
+            "namespace": "BP",
+        }
+    )
+    with pytest.warns(UserWarning, match="0/5 model genes"):
+        GOEnrichmentAnalyzer(model_with_subsystems, go_df)
+
+
+def test_gaf_not_qualifier_excluded(tmp_path):
+    from cellmetpro.analysis.pathway import load_go_annotations_from_gaf
+
+    def gaf_line(symbol, qualifier, term):
+        cols = ["UniProtKB", f"P_{symbol}", symbol, qualifier, term, "PMID:1", "IDA"]
+        cols += ["", "P", "", "", "protein", "taxon:9606", "20200101", "UniProt"]
+        return "\t".join(cols) + "\n"
+
+    path = tmp_path / "x.gaf"
+    path.write_text(
+        "!gaf-version: 2.2\n"
+        + gaf_line("HK1", "involved_in", "GO:1")
+        + gaf_line("HK2", "NOT|involved_in", "GO:1")
+    )
+    df = load_go_annotations_from_gaf(str(path))
+    assert list(df["gene_id"]) == ["HK1"]
+    assert list(df["db_object_id"]) == ["P_HK1"]
+
+
+def test_ora_counts_reaction_directions_once():
+    """R1 and R1_neg are one reaction in subsystem ORA, not two units."""
+    from cellmetpro.analysis.pathway import subsystem_enrichment
+
+    mapping = {"P": ["R1", "R1_neg", "R2"], "Q": ["R3", "R4", "R4_neg", "R5"]}
+    background = ["R1", "R1_neg", "R2", "R3", "R4", "R4_neg", "R5", "R6_neg"]
+    result = subsystem_enrichment(["R1", "R1_neg", "R6_neg"], background, mapping)
+    p = result.set_index("pathway").loc["P"]
+    assert p["n_sig_in_pathway"] == 1
+    assert p["n_pathway_total"] == 2
+    assert p["n_sig_total"] == 2  # R1 + R6_neg (only direction of R6)
+    assert p["n_background"] == 6

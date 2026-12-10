@@ -108,22 +108,26 @@ def test_compare_groups_invalid_method(reaction_scores, group_labels):
 
 
 def test_compare_groups_log2fc_direction(reaction_scores, group_labels):
-    """Test that log2fc sign correctly reflects direction of change.
+    """log2fc and cohens_d share one convention: group1 vs group2.
 
-    log2fc = log2(group2_mean / group1_mean)
-    - Positive log2fc means group2 > group1
-    - Negative log2fc means group2 < group1
+    log2fc = log2(group1_mean / group2_mean); positive = higher in group1.
     """
     da = DifferentialAnalysis(reaction_scores, group_labels)
-    result = da.compare_groups("A", "B")  # group1=A, group2=B
+    result = da.compare_groups("A", "B").set_index("reaction")  # group1=A
 
-    # R1 was made higher in group B (cells 5-9), so log2fc should be positive
-    r1_row = result[result["reaction"] == "R1"].iloc[0]
-    assert r1_row["log2fc"] > 0, "R1 should have positive log2fc (higher in B)"
+    # R1 was made higher in group B (cells 5-9): negative
+    assert result.loc["R1", "log2fc"] < 0
+    assert result.loc["R1", "cohens_d"] < 0
+    # R2 was made higher in group A (cells 0-4): positive
+    assert result.loc["R2", "log2fc"] > 0
+    assert result.loc["R2", "cohens_d"] > 0
 
-    # R2 was made higher in group A (cells 0-4), so log2fc should be negative
-    r2_row = result[result["reaction"] == "R2"].iloc[0]
-    assert r2_row["log2fc"] < 0, "R2 should have negative log2fc (higher in A)"
+
+def test_compare_groups_cohens_d_matches_effect_size(reaction_scores, group_labels):
+    da = DifferentialAnalysis(reaction_scores, group_labels)
+    compared = da.compare_groups("A", "B").set_index("reaction")["cohens_d"]
+    effect = da.compute_effect_size("A", "B").set_index("reaction")["cohens_d"]
+    pd.testing.assert_series_equal(compared.sort_index(), effect.sort_index())
 
 
 ## TEST F: P-value adjustments are valid
@@ -1099,14 +1103,12 @@ def test_compare_groups_pb_n_samples_correct(pb_scores, pb_groups, pb_samples):
 
 
 def test_compare_groups_pb_log2fc_direction(pb_scores, pb_groups, pb_samples):
-    """R1 was spiked in group B → log2fc should be positive (B > A)."""
+    """R1 was spiked in group B → log2fc (A vs B) should be negative."""
     pb = PseudoBulkAnalysis(pb_scores, pb_groups, pb_samples)
     result = pb.compare_groups("A", "B")
 
     r1_row = result[result["reaction"] == "R1"].iloc[0]
-    assert (
-        r1_row["log2fc"] > 0
-    ), f"Expected positive log2fc for R1, got {r1_row['log2fc']}"
+    assert r1_row["log2fc"] < 0
 
 
 def test_compare_groups_pb_detects_signal(pb_scores, pb_groups, pb_samples):
@@ -1283,3 +1285,177 @@ def test_compare_multiple_groups_pb_too_few_groups(
     )
     with pytest.raises(ValueError, match="at least 2 groups"):
         pb.compare_multiple_groups(groups=["A"])
+
+
+## NaN handling (blocked reactions / failed solves are NaN in COMPASS output)
+
+
+def test_adjust_pvalues_ignores_nan():
+    """One NaN p-value must not turn every adjusted value into NaN."""
+    from statsmodels.stats.multitest import multipletests
+
+    from cellmetpro.analysis._multitest import adjust_pvalues
+
+    p = np.array([0.01, 0.02, np.nan, 0.5])
+    adjusted = adjust_pvalues(p)
+
+    assert np.isnan(adjusted[2])
+    expected = multipletests(p[[0, 1, 3]], method="fdr_bh")[1]
+    np.testing.assert_allclose(adjusted[[0, 1, 3]], expected)
+
+
+def test_adjust_pvalues_all_nan():
+    from cellmetpro.analysis._multitest import adjust_pvalues
+
+    assert np.isnan(adjust_pvalues([np.nan, np.nan])).all()
+
+
+@pytest.mark.parametrize("method", ["wilcoxon", "ttest", "mannwhitneyu"])
+def test_compare_groups_with_nan_reaction(reaction_scores, group_labels, method):
+    """A fully-NaN (blocked) reaction and scattered NaNs keep other padj finite."""
+    scores = reaction_scores.copy()
+    scores.loc["R5"] = np.nan  # blocked everywhere
+    scores.loc["R3", "cell_0"] = np.nan  # one failed solve
+
+    result = DifferentialAnalysis(scores, group_labels).compare_groups(
+        "A", "B", method=method
+    )
+    result = result.set_index("reaction")
+
+    assert np.isnan(result.loc["R5", "padj_bh"])
+    others = result.drop("R5")
+    assert others["pvalue"].notna().all()
+    assert others["padj_bh"].notna().all()
+    assert others["padj_bonf"].notna().all()
+
+
+def test_compare_groups_constant_ttest_does_not_poison_fdr(
+    reaction_scores, group_labels
+):
+    """t-test on a constant reaction gives NaN p; the rest must stay adjusted."""
+    scores = reaction_scores.copy()
+    scores.loc["R4"] = 1.0
+
+    result = DifferentialAnalysis(scores, group_labels).compare_groups(
+        "A", "B", method="ttest"
+    )
+
+    assert result.set_index("reaction").drop("R4")["padj_bh"].notna().all()
+
+
+def test_effect_size_with_nan(reaction_scores, group_labels):
+    scores = reaction_scores.copy()
+    scores.loc["R5"] = np.nan
+    scores.loc["R1", "cell_9"] = np.nan
+
+    result = DifferentialAnalysis(scores, group_labels).compute_effect_size("A", "B")
+    result = result.set_index("reaction")
+
+    assert np.isnan(result.loc["R5", "cohens_d"])
+    assert result.loc["R5", "interpretation"] == "undefined"
+    assert np.isfinite(result.loc["R1", "cohens_d"])
+
+
+def test_multiple_groups_and_posthoc_with_nan(
+    multi_group_reaction_scores, multi_group_labels
+):
+    scores = multi_group_reaction_scores.copy()
+    first, last = scores.index[0], scores.index[-1]
+    scores.loc[last] = np.nan
+    scores.iloc[0, 0] = np.nan
+
+    da = DifferentialAnalysis(scores, multi_group_labels)
+    result = da.compare_multiple_groups().set_index("reaction")
+    assert result.drop(last)["padj_bh"].notna().all()
+
+    posthoc = da.posthoc_tests(first, method="dunn")
+    assert posthoc["pvalue"].notna().all()
+
+
+## COMPASS consistency transform
+
+
+def test_reaction_consistencies_transform():
+    from cellmetpro.analysis.differential import compute_reaction_consistencies
+
+    scores = pd.DataFrame(
+        {"c1": [0.0, 5.0, np.nan, 2.0], "c2": [3.0, 5.0, np.nan, 7.0]},
+        index=["R1", "R2_const", "R3_blocked", "R4"],
+    )
+    cons = compute_reaction_consistencies(scores)
+
+    # Constant and fully-blocked reactions are dropped
+    assert list(cons.index) == ["R1", "R4"]
+    # Higher score (penalty) -> lower consistency; global min is 0
+    raw = -np.log(scores.loc[["R1", "R4"]] + 1)
+    pd.testing.assert_frame_equal(cons, raw - raw.min().min())
+    assert cons.min().min() == 0
+    assert cons.loc["R1", "c1"] > cons.loc["R1", "c2"]
+
+
+def test_reaction_consistencies_rejects_negative():
+    from cellmetpro.analysis.differential import compute_reaction_consistencies
+
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_reaction_consistencies(pd.DataFrame({"c1": [-1.0, 2.0]}))
+
+
+def test_all_pairwise_fdr_is_global(multi_group_reaction_scores, multi_group_labels):
+    """BH must be applied over every test of every pair, not per pair."""
+    from cellmetpro.analysis._multitest import adjust_pvalues
+
+    da = DifferentialAnalysis(multi_group_reaction_scores, multi_group_labels)
+    result = da.all_pairwise_comparisons()
+
+    np.testing.assert_allclose(
+        result["padj_bh"], adjust_pvalues(result["pvalue"], method="fdr_bh")
+    )
+
+
+## Pseudoreplication after microclustering
+
+
+def test_collapse_microclusters():
+    from cellmetpro.analysis.differential import (
+        collapse_microclusters,
+        count_duplicate_cells,
+    )
+
+    cells = [f"c{i}" for i in range(6)]
+    scores = pd.DataFrame([[1.0, 1.0, 1.0, 5.0, 5.0, 5.0]], index=["R1"], columns=cells)
+    groups = pd.Series(["A", "A", "A", "B", "B", "B"], index=cells)
+    mc = pd.Series(["m0", "m0", "m0", "m1", "m1", "m1"], index=cells)
+
+    assert count_duplicate_cells(scores) == 4
+    collapsed, labels = collapse_microclusters(scores, groups, mc)
+
+    assert list(collapsed.columns) == ["m0", "m1"]
+    assert collapsed.loc["R1", "m1"] == 5.0
+    assert labels.to_dict() == {"m0": "A", "m1": "B"}
+
+
+def test_collapse_microclusters_warns_on_mixed_groups():
+    from cellmetpro.analysis.differential import collapse_microclusters
+
+    cells = ["c0", "c1", "c2", "c3"]
+    scores = pd.DataFrame([[1.0, 1.0, 2.0, 2.0]], index=["R1"], columns=cells)
+    groups = pd.Series(["A", "B", "B", "B"], index=cells)
+    mc = pd.Series(["m0", "m0", "m1", "m1"], index=cells)
+
+    with pytest.warns(UserWarning, match="mix groups"):
+        collapse_microclusters(scores, groups, mc)
+
+
+def test_pseudobulk_small_rank_test_warns(pb_scores, pb_groups, pb_samples):
+    pb = PseudoBulkAnalysis(pb_scores, pb_groups, pb_samples)
+    n_per_group = pb_samples.groupby(pb_groups).nunique().min()
+    if n_per_group >= 4:
+        pytest.skip("fixture has enough replicates")
+    with pytest.warns(UserWarning, match="cannot reach"):
+        pb.compare_groups("A", "B", method="mannwhitneyu")
+
+
+def test_pseudobulk_sum_warns(pb_scores, pb_groups, pb_samples):
+    pb = PseudoBulkAnalysis(pb_scores, pb_groups, pb_samples)
+    with pytest.warns(UserWarning, match="sum"):
+        pb.aggregate(method="sum")

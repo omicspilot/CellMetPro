@@ -28,7 +28,9 @@ MODEL_URLS = {
     "human": "https://github.com/SysBioChalmers/Human-GEM/raw/main/model/Human-GEM.xml",
     "mouse": "https://github.com/SysBioChalmers/Mouse-GEM/raw/main/model/Mouse-GEM.xml",
     "recon2": "https://www.vmh.life/files/reconstructions/ReconMaps/Recon2.v04.mat",
-    "recon3d": "https://www.vmh.life/files/reconstructions/ReconMaps/Recon3D.mat",
+    # VMH's Recon3D.mat link serves an HTML page (checked 2026-12-10); BiGG
+    # hosts the same reconstruction (gene IDs: Entrez + transcript, e.g. 26_AT1)
+    "recon3d": "http://bigg.ucsd.edu/static/models/Recon3D.json",
 }
 
 
@@ -74,11 +76,27 @@ def _download_model(url: str, dest: Path, auto_confirm: bool = False) -> None:
     try:
         urllib.request.urlretrieve(url, dest, reporthook=_reporthook)
         print()  # newline after progress
+        _check_not_html(dest, url)
         logger.info(f"Downloaded model to {dest}")
     except Exception as e:
         if dest.exists():
             dest.unlink()
         raise RuntimeError(f"Failed to download model from {url}: {e}") from e
+
+
+def _check_not_html(path: Path, url: str) -> None:
+    """Fail if a download is a web page (dead link / login wall), not a model.
+
+    Otherwise the page would be cached under the model's name and every
+    later load would fail with an unrelated parse error.
+    """
+    with open(path, "rb") as f:
+        head = f.read(512).lstrip().lower()
+    if head.startswith((b"<!doctype html", b"<html")):
+        raise ValueError(
+            f"{url} returned an HTML page, not a model file. The link may have "
+            f"moved; download the model manually and pass its path."
+        )
 
 
 def load_human_gem() -> cobra.Model:

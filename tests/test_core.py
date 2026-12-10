@@ -1,6 +1,7 @@
 """Tests for core module."""
 
 import importlib.util
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -502,6 +503,47 @@ class TestMicroclustering:
 
         assert unpooled.shape[1] == 5  # Back to 5 cells
 
+    def test_unpool_results_uses_cluster_names_not_positions(self, expression_df):
+        """Shuffled cluster columns must still map each cell to its own cluster."""
+        from cellmetpro.core.microclustering import (
+            MicroclusterConfig,
+            microcluster,
+            unpool_results,
+        )
+
+        config = MicroclusterConfig(cells_per_cluster=2, method="kmeans")
+        mc_result = microcluster(expression_df, config)
+        names = list(mc_result.pooled_expression.columns)
+
+        # One row whose value encodes the cluster index, columns reversed
+        cluster_results = pd.DataFrame(
+            [[float(i) for i in range(len(names))]], index=["rxn"], columns=names
+        )[names[::-1]]
+
+        unpooled = unpool_results(cluster_results, mc_result)
+
+        for cell, cluster_idx in mc_result.cell_to_cluster.items():
+            assert unpooled.loc["rxn", cell] == float(cluster_idx)
+
+    def test_unpool_results_missing_cluster_raises(self, expression_df):
+        """A cluster without results must fail loudly, not misassign."""
+        from cellmetpro.core.microclustering import (
+            MicroclusterConfig,
+            microcluster,
+            unpool_results,
+        )
+
+        config = MicroclusterConfig(cells_per_cluster=2, method="kmeans")
+        mc_result = microcluster(expression_df, config)
+        cluster_results = pd.DataFrame(
+            np.zeros((1, mc_result.n_clusters)),
+            index=["rxn"],
+            columns=mc_result.pooled_expression.columns,
+        ).iloc[:, 1:]
+
+        with pytest.raises(KeyError, match="no results"):
+            unpool_results(cluster_results, mc_result)
+
     def test_filter_genes_fano(self, expression_df):
         """Test Fano factor gene filtering."""
         from cellmetpro.core.microclustering import filter_genes_fano
@@ -770,6 +812,21 @@ class TestIntegration:
         assert result.reaction_scores is not None
         assert result.config.beta == 0.95
 
+    def test_parallel_matches_sequential(self, simple_model, large_expression_df):
+        """Parallel scoring must give the same values in the input cell order."""
+        from cellmetpro.core.compass import CompassConfig, CompassScorer
+
+        expr = large_expression_df.iloc[:, :12]
+        seq = CompassScorer(
+            simple_model, expr, CompassConfig(n_processes=1, show_progress=False)
+        ).optimize_reactions()
+        par = CompassScorer(
+            simple_model, expr, CompassConfig(n_processes=3, show_progress=False)
+        ).optimize_reactions()
+
+        assert list(par.columns) == list(expr.columns)
+        pd.testing.assert_frame_equal(seq, par)
+
     def test_compass_with_adata(self, simple_model, adata):
         """Test COMPASS with AnnData input."""
         from cellmetpro.core.compass import CompassConfig, CompassScorer
@@ -1017,22 +1074,17 @@ class TestCompassScoreAndOptimize:
         # Compute penalties first
         penalties = scorer.compute_reaction_penalties()
 
-        # Get internal reactions
-        internal_reactions = [
-            rxn.id
-            for rxn in simple_model.reactions
-            if rxn.id in penalties.index and not rxn.boundary
-        ]
+        assert set(penalties.index) == {r.id for r in simple_model.reactions}
 
-        # Precompute max fluxes
-        model_copy = simple_model.copy()
-        scorer._precompute_max_fluxes(model_copy, internal_reactions)
+        # Precompute max fluxes for every direction of internal reactions
+        directions = scorer._reaction_directions()
+        scorer._precompute_max_fluxes(scorer.model, directions)
 
-        # Check cache is populated
-        assert len(scorer._max_flux_cache) > 0
-        for rxn_id in internal_reactions:
-            assert rxn_id in scorer._max_flux_cache
-            assert scorer._max_flux_cache[rxn_id] >= 0
+        assert {d.score_id for d in directions} == {"R1", "R2", "R3"}
+        for d in directions:
+            assert scorer._max_flux_cache[d.score_id] >= 0
+        # EX_A limits uptake of A to 10: every pathway A -> C carries <= 10
+        assert scorer._max_flux_cache["R1"] == pytest.approx(10.0)
 
     def test_reaction_scores_property(self, simple_model, expression_df):
         """Test the reaction_scores property."""
@@ -1177,16 +1229,10 @@ class TestCompassOptimizations:
         scorer = CompassScorer(simple_model, expression_df, config)
 
         # Run penalty computation
-        penalties = scorer.compute_reaction_penalties()
+        scorer.compute_reaction_penalties()
 
         # Pre-compute max fluxes
-        model = simple_model.copy()
-        internal_reactions = [
-            rxn.id
-            for rxn in model.reactions
-            if rxn.id in penalties.index and not rxn.boundary
-        ]
-        scorer._precompute_max_fluxes(model, internal_reactions)
+        scorer._precompute_max_fluxes(scorer.model, scorer._reaction_directions())
 
         # Max flux cache should be populated
         assert len(scorer._max_flux_cache) > 0
@@ -2142,3 +2188,71 @@ class TestGetOrComputeMaxFluxes:
         assert isinstance(cache1, CompassCache)
         assert "tiny" in cache1.model_id
         assert cache1.model_id == cache2.model_id
+
+
+class TestCompassFallbacks:
+    """Blocked reactions / failed solves must be NaN, not a raw penalty."""
+
+    def test_blocked_reaction_scored_nan(self, simple_model, expression_df):
+        import cobra
+
+        from cellmetpro.core.compass import CompassConfig, CompassScorer
+
+        model = simple_model.copy()
+        dead_end = cobra.Metabolite("D", compartment="c")
+        r4 = cobra.Reaction("R4")
+        r4.add_metabolites({model.metabolites.get_by_id("C"): -1, dead_end: 1})
+        r4.bounds = (0, 1000)
+        r4.gene_reaction_rule = "gene5"
+        model.add_reactions([r4])
+
+        for n_proc in (1, 2):
+            scores = CompassScorer(
+                model,
+                expression_df,
+                CompassConfig(n_processes=n_proc, show_progress=False),
+            ).optimize_reactions()
+            assert scores.loc["R4"].isna().all()
+            assert scores.drop("R4").notna().all().all()
+
+
+def test_cache_key_changes_with_bounds(simple_model, tmp_path):
+    """Changing a bound (e.g. a medium) must not reuse cached max fluxes."""
+    from cellmetpro.core.cache import CompassCache
+
+    model = simple_model.copy()
+    before = CompassCache.from_model(model, cache_dir=tmp_path).model_id
+    model.reactions.EX_A.lower_bound = -5
+    after = CompassCache.from_model(model, cache_dir=tmp_path).model_id
+    assert before != after
+
+
+class TestModelDownload:
+    """Model download safeguards (no network: urlretrieve is patched)."""
+
+    def test_html_download_rejected_and_not_cached(self, tmp_path, monkeypatch):
+        import urllib.request
+
+        from cellmetpro.models import _download_model
+
+        def fake_retrieve(url, dest, reporthook=None):
+            Path(dest).write_text("<!DOCTYPE html><html><body>moved</body></html>")
+
+        monkeypatch.setattr(urllib.request, "urlretrieve", fake_retrieve)
+        dest = tmp_path / "recon.mat"
+        with pytest.raises(RuntimeError, match="HTML page"):
+            _download_model("http://example.org/x.mat", dest, auto_confirm=True)
+        assert not dest.exists()
+
+    def test_model_file_accepted(self, tmp_path, monkeypatch):
+        import urllib.request
+
+        from cellmetpro.models import _download_model
+
+        def fake_retrieve(url, dest, reporthook=None):
+            Path(dest).write_text('{"id": "m", "reactions": []}')
+
+        monkeypatch.setattr(urllib.request, "urlretrieve", fake_retrieve)
+        dest = tmp_path / "m.json"
+        _download_model("http://example.org/m.json", dest, auto_confirm=True)
+        assert dest.exists()

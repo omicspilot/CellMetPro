@@ -137,7 +137,9 @@ def microcluster(
     logger.info(f"Target: ~{target_n_clusters} clusters")
 
     # Get expression matrix (cells x genes)
-    expr_matrix = expr_df.T.values
+    # Neighbors on log2(x + 1) (as COMPASS does): linear-scale input is
+    # dominated by a few highly expressed genes. Pooling stays on the input scale.
+    expr_matrix = np.log2(np.clip(expr_df.T.to_numpy(dtype=float), 0, None) + 1.0)
 
     # Compute PCA if needed
     n_pcs = min(config.n_pcs, expr_matrix.shape[1], expr_matrix.shape[0] - 1)
@@ -161,6 +163,7 @@ def microcluster(
             knn_distances,
             config.resolution,
             config.random_state,
+            target_n_clusters,
         )
     elif config.method == "kmeans":
         labels = _kmeans_clustering(pca_coords, target_n_clusters, config.random_state)
@@ -223,14 +226,23 @@ def unpool_results(
     if cell_names is None:
         cell_names = list(microcluster_result.cell_to_cluster.keys())
 
-    # Map each cell to its cluster's results
-    cell_results = {}
-    for cell_name in cell_names:
-        cluster_idx = microcluster_result.cell_to_cluster[cell_name]
-        cluster_col = cluster_results.columns[cluster_idx]
-        cell_results[cell_name] = cluster_results[cluster_col]
+    # Look clusters up by name, never by position: column order of
+    # ``cluster_results`` is not guaranteed (e.g. parallel scoring inserts
+    # columns in batch-completion order).
+    cluster_names = microcluster_result.pooled_expression.columns
+    missing = set(cluster_names) - set(cluster_results.columns)
+    if missing:
+        raise KeyError(
+            f"{len(missing)} microclusters have no results, "
+            f"e.g. {sorted(missing)[:5]}"
+        )
 
-    return pd.DataFrame(cell_results)
+    cell_clusters = [
+        cluster_names[microcluster_result.cell_to_cluster[cell]] for cell in cell_names
+    ]
+    unpooled = cluster_results.loc[:, cell_clusters]
+    unpooled.columns = pd.Index(cell_names)
+    return unpooled
 
 
 def _process_expression(
@@ -264,14 +276,15 @@ def _leiden_clustering(
     knn_distances: np.ndarray,
     resolution: float,
     random_state: int,
+    fallback_n_clusters: int,
 ) -> np.ndarray:
-    """Perform Leiden clustering on KNN graph."""
+    """Perform Leiden clustering on KNN graph (k-means if leidenalg is missing)."""
     try:
         import igraph as ig
         import leidenalg
     except ImportError:
         logger.warning("leidenalg not installed, falling back to k-means")
-        return _kmeans_clustering(coords, len(coords) // 100, random_state)
+        return _kmeans_clustering(coords, fallback_n_clusters, random_state)
 
     n_cells = len(coords)
 

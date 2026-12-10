@@ -110,7 +110,8 @@ cellmetpro pathway significant_reactions.txt --method subsystem --plot
 ```python
 import cellmetpro as cmp
 
-# Load data
+# Load data: COMPASS needs linear-scale normalized expression (e.g. CP10k,
+# not log1p). Undo a log1p transform with np.expm1 if needed.
 loader = cmp.DataLoader("expression.h5ad")
 adata = loader.load()
 
@@ -122,14 +123,16 @@ config = cmp.CompassConfig(beta=0.95, n_processes=4)
 scorer = cmp.CompassScorer(model, adata, config)
 result = scorer.score()
 
-# Differential analysis
-from cellmetpro.analysis import DifferentialAnalysis
-da = DifferentialAnalysis(result.reaction_scores, cell_groups)
-diff_results = da.compare_groups("control", "treatment")
+# Differential analysis on consistencies (higher = more active); effects are
+# "group1 vs group2", positive = higher in group1
+from cellmetpro.analysis import DifferentialAnalysis, compute_reaction_consistencies
+consistencies = compute_reaction_consistencies(result.reaction_scores)
+da = DifferentialAnalysis(consistencies, cell_groups)
+diff_results = da.compare_groups("treatment", "control")
 
-# Visualize
+# Visualize (Cohen's d is the COMPASS effect size)
 from cellmetpro.visualization import plot_volcano
-plot_volcano(diff_results, save="volcano.png")
+plot_volcano(diff_results, log2fc_col="cohens_d", xlabel="Cohen's d", save="volcano.png")
 ```
 
 ---
@@ -163,7 +166,8 @@ adata = loader.load()
 adata = load_seurat_rds(
     "seurat_object.rds",
     assay="RNA",      # Which assay to extract (default: DefaultAssay)
-    slot="data"       # "counts", "data", or "scale.data"
+    slot="data"       # "counts", "data", or "scale.data" (data = log1p:
+                      # use np.expm1 before COMPASS; scale.data is unusable)
 )
 
 # Cell metadata and embeddings (UMAP, PCA) are automatically extracted
@@ -332,11 +336,30 @@ echo 'eval "$(register-python-argcomplete cellmetpro)"' \
 
 **COMPASS** (Characterizing Cell states through metabolic Profiling of the Transcriptome) integrates scRNA-seq data with Genome-Scale Metabolic Models (GEMs) to infer metabolic activity at single-cell resolution.
 
-The algorithm:
+The algorithm (following the reference implementation):
 
-1. Maps gene expression to reaction penalties
-2. Optimizes flux through each reaction subject to stoichiometric constraints
-3. Scores reactions based on consistency with expression data
+1. Evaluates GPR rules on linear-scale expression (AND = min, OR = sum) and
+   converts them to penalties `1 / (1 + log2(1 + expression))`; reactions
+   without expression evidence get the maximum penalty of 1.
+2. For each reaction direction (`<id>` forward, `<id>_neg` reverse), forces
+   95% of its maximum flux and minimizes the total penalty of all fluxes.
+3. That minimum is the reaction score: **higher = less consistent with
+   expression**. Blocked directions are NaN. For statistics, use
+   consistencies `-log(score + 1)` (`compute_reaction_consistencies`).
+
+Each LP solve is expensive on genome-scale models: use `--microcluster` for
+real datasets, and test differential activity per microcluster
+(`differential --microclusters`) rather than per cell. When cells come from
+several donors or animals, test per sample instead
+(`differential --sample-col donor`, pseudobulk).
+
+Gene identifiers must match the model's namespace. Human-GEM (Ensembl IDs,
+symbols as names), Mouse-GEM (MGI symbols) and Recon3D (Entrez, symbols as
+names) match symbol or ID data automatically. For other combinations, e.g.
+human data on Mouse-GEM, translate genes first with an ortholog table
+(`run --gene-map orthologs.csv`); case-insensitive symbol matching is not
+orthology. For GO enrichment pass the ontology (`pathway --go-obo
+go-basic.obo`) so annotations propagate to parent terms.
 
 ---
 

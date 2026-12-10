@@ -10,8 +10,12 @@ import argparse
 import logging
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from rich_argparse import RawDescriptionRichHelpFormatter, RichHelpFormatter
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # Configure logging
 logging.basicConfig(
@@ -129,7 +133,8 @@ Examples:
     run_parser.add_argument(
         "--normalize",
         action="store_true",
-        help="Normalize expression data before analysis",
+        help="Library-size normalize counts (CP10k by default, no log) before "
+        "analysis. COMPASS expects linear-scale normalized expression.",
     )
     run_parser.add_argument(
         "--target-sum",
@@ -150,7 +155,27 @@ Examples:
         type=str,
         choices=["counts", "data", "scale.data"],
         default="data",
-        help="Seurat slot to extract: counts, data, or scale.data (default: data)",
+        help="Seurat slot to extract: counts or data (default: data). 'data' "
+        "(log1p of normalized counts) is converted back to linear scale; "
+        "'scale.data' (z-scores) cannot be used for COMPASS.",
+    )
+
+    run_parser.add_argument(
+        "--gene-id-source",
+        type=str,
+        default="auto",
+        help="Model gene field to match expression gene names against: 'id', "
+        "'name', an annotation key such as 'hgnc.symbol' or 'ensembl', or "
+        "'auto' (default: whichever matches most genes)",
+    )
+
+    run_parser.add_argument(
+        "--gene-map",
+        type=Path,
+        default=None,
+        help="CSV/TSV mapping expression gene IDs (first column) to model gene "
+        "IDs (second column), e.g. a human->mouse ortholog table. Many-to-one "
+        "genes are summed, one-to-many copied, unmapped genes dropped.",
     )
 
     # COMPASS parameters
@@ -291,8 +316,18 @@ Examples:
     diff_parser.add_argument(
         "--method",
         choices=["wilcoxon", "ttest", "mannwhitneyu", "kruskal", "anova"],
-        default="wilcoxon",
-        help="Statistical test method (default: wilcoxon)",
+        default=None,
+        help="Statistical test method (default: wilcoxon for cell-level tests, "
+        "ttest with --sample-col)",
+    )
+    diff_parser.add_argument(
+        "--sample-col",
+        type=str,
+        default=None,
+        help="Column of the groups file holding the biological replicate "
+        "(donor/animal/sample) of each cell: scores are averaged per sample "
+        "and samples are tested (pseudobulk), avoiding pseudoreplication. "
+        "Recommended whenever replicates exist.",
     )
     diff_parser.add_argument(
         "--fdr-threshold",
@@ -304,7 +339,27 @@ Examples:
         "--log2fc-threshold",
         type=float,
         default=0.5,
-        help="Log2 fold change threshold (default: 0.5)",
+        help="Log2 fold change threshold, used for the volcano plot only when "
+        "Cohen's d is unavailable (default: 0.5)",
+    )
+    diff_parser.add_argument(
+        "--microclusters",
+        type=Path,
+        default=None,
+        help="microclusters.csv written by 'run --microcluster': test one "
+        "observation per microcluster instead of duplicated cells",
+    )
+    diff_parser.add_argument(
+        "--effect-threshold",
+        type=float,
+        default=0.5,
+        help="|Cohen's d| threshold for the volcano plot (default: 0.5)",
+    )
+    diff_parser.add_argument(
+        "--no-consistency",
+        action="store_true",
+        help="Test raw COMPASS scores (penalties: higher = less active) instead "
+        "of consistencies -log(score + 1) (higher = more active, the default)",
     )
     diff_parser.add_argument(
         "--plot",
@@ -432,6 +487,14 @@ Examples:
         help="GO annotations file (GAF format) for GO enrichment",
     )
     pathway_parser.add_argument(
+        "--go-obo",
+        type=Path,
+        default=None,
+        help="GO ontology (e.g. go-basic.obo): propagate annotations to "
+        "ancestor terms and add term names. Strongly recommended with "
+        "--go-annotations; without it only direct annotations are counted.",
+    )
+    pathway_parser.add_argument(
         "--fdr-threshold",
         type=float,
         default=0.05,
@@ -514,6 +577,13 @@ Examples:
         type=Path,
         help="Cell type labels file for integration quality metrics",
     )
+    batch_parser.add_argument(
+        "--covariates",
+        nargs="+",
+        default=None,
+        help="Columns of the batches file to protect during ComBat (e.g. "
+        "condition). Needed when batch is confounded with biology.",
+    )
 
     # Trajectory analysis command
     traj_parser = subparsers.add_parser(
@@ -537,7 +607,16 @@ Examples:
     traj_parser.add_argument(
         "--root-cell",
         type=str,
-        help="Root cell ID for pseudotime (auto-detect if not specified)",
+        help="Root cell ID for pseudotime (if omitted, the direction of "
+        "pseudotime is arbitrary)",
+    )
+    traj_parser.add_argument(
+        "--pseudotime",
+        type=Path,
+        default=None,
+        help="CSV (cell_id, pseudotime) computed from the transcriptome. "
+        "Recommended: deriving pseudotime from the same scores that are then "
+        "tested against it is circular.",
     )
     traj_parser.add_argument(
         "--method",
@@ -584,10 +663,16 @@ def run_analysis(args: argparse.Namespace) -> int:
         Exit code (0 for success).
     """
 
+    import numpy as np
+    import pandas as pd
+    from scipy.sparse import issparse
+
     from cellmetpro.core import (
         CompassConfig,
         CompassScorer,
         DataLoader,
+        load_gene_map,
+        map_gene_ids,
         microcluster,
         normalize_expression,
         to_dataframe,
@@ -611,18 +696,39 @@ def run_analysis(args: argparse.Namespace) -> int:
     # Handle Seurat files with special options
     if str(args.input).endswith(".rds"):
         logger.info("Detected Seurat RDS file")
+        if args.slot == "scale.data":
+            logger.error(
+                "Seurat 'scale.data' holds z-scores (negative values), which "
+                "COMPASS cannot use. Use --slot data or --slot counts --normalize."
+            )
+            return 1
         adata = loader.load_seurat(assay=args.assay, slot=args.slot)
+        if args.slot == "data":
+            # Seurat 'data' = log1p(normalized counts); COMPASS applies its own
+            # log2(x + 1) to reaction expression and needs linear scale.
+            logger.info("Converting Seurat 'data' slot from log1p to linear scale")
+            adata.X = adata.X.expm1() if issparse(adata.X) else np.expm1(adata.X)
     else:
         adata = loader.load()
     logger.info(f"Loaded {adata.n_obs} cells x {adata.n_vars} genes")
 
-    # Normalize if requested
+    # Normalize if requested (linear scale: COMPASS log-transforms internally)
     if args.normalize:
-        logger.info("Normalizing expression data...")
-        adata = normalize_expression(adata, target_sum=args.target_sum)
+        logger.info("Normalizing expression data (library size, no log)...")
+        adata = normalize_expression(
+            adata, target_sum=args.target_sum, log_transform=False
+        )
 
     # Convert to DataFrame (genes x cells)
     expression_df = to_dataframe(adata, genes_as_rows=True)
+
+    if args.gene_map is not None:
+        logger.info(f"Mapping gene identifiers with {args.gene_map}")
+        try:
+            expression_df = map_gene_ids(expression_df, load_gene_map(args.gene_map))
+        except ValueError as exc:
+            logger.error(str(exc))
+            return 1
 
     # Load metabolic model
     logger.info(f"Loading metabolic model: {args.model}")
@@ -639,6 +745,7 @@ def run_analysis(args: argparse.Namespace) -> int:
         n_neighbors=args.n_neighbors,
         n_processes=args.n_processes,
         batch_size=args.batch_size,
+        gene_id_source=args.gene_id_source,
         show_progress=not args.no_progress,
     )
 
@@ -670,6 +777,26 @@ def run_analysis(args: argparse.Namespace) -> int:
         result.reaction_scores = unpool_results(
             result.reaction_scores, microcluster_result
         )
+        # Needed downstream to test at microcluster level (no pseudoreplication)
+        names = microcluster_result.pooled_expression.columns
+        mc_path = args.output / "microclusters.csv"
+        pd.DataFrame(
+            {
+                "cell_id": list(microcluster_result.cell_to_cluster),
+                "microcluster": [
+                    names[idx] for idx in microcluster_result.cell_to_cluster.values()
+                ],
+            }
+        ).to_csv(mc_path, index=False)
+        logger.info(f"Microcluster assignments saved to {mc_path}")
+        if result.uptake_scores is not None:
+            result.uptake_scores = unpool_results(
+                result.uptake_scores, microcluster_result
+            )
+        if result.secretion_scores is not None:
+            result.secretion_scores = unpool_results(
+                result.secretion_scores, microcluster_result
+            )
 
     # Save results
     logger.info(f"Saving results to {args.output}/")
@@ -705,6 +832,9 @@ def run_analysis(args: argparse.Namespace) -> int:
         "n_neighbors": config.n_neighbors,
         "n_processes": config.n_processes,
         "batch_size": config.batch_size,
+        "exchange_limit": config.exchange_limit,
+        "gene_id_source": scorer.gene_id_source,
+        "gene_map": str(args.gene_map) if args.gene_map else None,
         "microcluster": args.microcluster,
         "cells_per_cluster": args.cells_per_cluster if args.microcluster else None,
         "n_cells": adata.n_obs,
@@ -800,7 +930,13 @@ def run_differential(args: argparse.Namespace) -> int:
     """
     import pandas as pd
 
-    from cellmetpro.analysis.differential import DifferentialAnalysis
+    from cellmetpro.analysis.differential import (
+        DifferentialAnalysis,
+        PseudoBulkAnalysis,
+        collapse_microclusters,
+        compute_reaction_consistencies,
+        count_duplicate_cells,
+    )
 
     logger.info("CellMetPro Differential Analysis")
     logger.info("=" * 50)
@@ -810,14 +946,54 @@ def run_differential(args: argparse.Namespace) -> int:
     scores = pd.read_csv(args.scores, index_col=0)
     logger.info(f"Loaded {scores.shape[0]} reactions x {scores.shape[1]} cells")
 
+    if args.no_consistency:
+        logger.warning(
+            "Testing raw COMPASS scores: these are penalties, so a positive "
+            "effect means LESS active in group1."
+        )
+    else:
+        n_before = len(scores)
+        try:
+            scores = compute_reaction_consistencies(scores)
+        except ValueError as exc:
+            logger.error(
+                f"{exc} Already-transformed or batch-corrected values must be "
+                f"tested with --no-consistency (batch-correct consistencies, "
+                f"not raw scores)."
+            )
+            return 1
+        logger.info(
+            f"Converted scores to consistencies -log(score + 1) "
+            f"(higher = more active); dropped {n_before - len(scores)} constant "
+            f"or blocked reactions"
+        )
+
     # Load group labels
     logger.info(f"Loading group labels from {args.groups}")
     sep = "\t" if str(args.groups).endswith((".tsv", ".txt")) else ","
     groups_df = pd.read_csv(args.groups, sep=sep)
 
     # Handle different group file formats
-    group_col = "group" if "group" in groups_df.columns else groups_df.columns[1]
-    if "cell_id" in groups_df.columns:
+    samples: pd.Series | None = None
+    if args.sample_col is not None:
+        if args.sample_col not in groups_df.columns:
+            logger.error(
+                f"--sample-col '{args.sample_col}' not found in {args.groups} "
+                f"(columns: {list(groups_df.columns)})"
+            )
+            return 1
+        id_col = "cell_id" if "cell_id" in groups_df.columns else groups_df.columns[0]
+        label_cols = [
+            c for c in groups_df.columns if c not in (id_col, args.sample_col)
+        ]
+        if not label_cols:
+            logger.error("Groups file needs a group column besides the sample column")
+            return 1
+        group_col = "group" if "group" in label_cols else label_cols[0]
+        groups = pd.Series(groups_df[group_col].values, index=groups_df[id_col])
+        samples = pd.Series(groups_df[args.sample_col].values, index=groups_df[id_col])
+    elif "cell_id" in groups_df.columns:
+        group_col = "group" if "group" in groups_df.columns else groups_df.columns[1]
         groups = pd.Series(groups_df[group_col].values, index=groups_df["cell_id"])
     elif groups_df.shape[1] == 2:
         groups = pd.Series(groups_df.iloc[:, 1].values, index=groups_df.iloc[:, 0])
@@ -830,6 +1006,8 @@ def run_differential(args: argparse.Namespace) -> int:
         stripped = groups.index.str.replace(r"-\d+$", "", regex=True)
         if len(scores.columns.intersection(stripped)) > 0:
             groups.index = stripped
+            if samples is not None:
+                samples.index = stripped
 
     # Check overlap
     common_cells = scores.columns.intersection(groups.index)
@@ -839,12 +1017,67 @@ def run_differential(args: argparse.Namespace) -> int:
         logger.error("No common cells between scores and groups")
         return 1
 
+    if samples is not None:
+        # Averaging per sample already removes microcluster duplication
+        n_samples = samples[common_cells].nunique()
+        logger.info(
+            f"Pseudobulk: averaging {len(common_cells)} cells into {n_samples} "
+            f"samples ('{args.sample_col}'); samples are the unit of replication"
+        )
+    elif args.microclusters is not None:
+        mc = pd.read_csv(args.microclusters)
+        cell_to_cluster = pd.Series(mc["microcluster"].values, index=mc["cell_id"])
+        scores, groups = collapse_microclusters(scores, groups, cell_to_cluster)
+        common_cells = scores.columns
+        logger.info(f"Testing at microcluster level: {len(common_cells)} microclusters")
+    else:
+        n_dup = count_duplicate_cells(scores[common_cells])
+        if n_dup > 0.5 * len(common_cells):
+            logger.warning(
+                f"{n_dup}/{len(common_cells)} cells have identical scores to another "
+                f"cell (microclustered output?). Cell-level tests then count each "
+                f"microcluster many times and p-values are far too small; pass "
+                f"--microclusters microclusters.csv."
+            )
+
     unique_groups = groups[common_cells].unique()
     logger.info(f"Groups: {list(unique_groups)}")
 
     # Create output directory
     args.output.mkdir(parents=True, exist_ok=True)
 
+    if samples is not None:
+        method: Any = args.method or "ttest"
+        pb = PseudoBulkAnalysis(scores[common_cells], groups[common_cells], samples)
+        try:
+            if args.group1 and args.group2:
+                g1, g2 = args.group1, args.group2
+            elif len(unique_groups) == 2:
+                g1, g2 = sorted(unique_groups)
+            else:
+                g1 = g2 = None
+            if g1 is not None and g2 is not None:
+                if method not in ("ttest", "wilcoxon", "mannwhitneyu"):
+                    logger.error(f"--method {method} needs more than two groups")
+                    return 1
+                logger.info(
+                    f"Pseudobulk comparison: {g1} vs {g2} ({method}; positive "
+                    f"effects = higher in {g1})"
+                )
+                result = pb.compare_groups(g1, g2, method=method)
+                output_file = args.output / f"differential_pseudobulk_{g1}_vs_{g2}.csv"
+            else:
+                if method not in ("anova", "kruskal"):
+                    method = "anova"
+                logger.info(f"Pseudobulk multi-group comparison ({method})")
+                result = pb.compare_multiple_groups(method=method)
+                output_file = args.output / "differential_pseudobulk_multigroup.csv"
+        except ValueError as exc:
+            logger.error(str(exc))
+            return 1
+        return _finish_differential(args, result, output_file)
+
+    method = args.method or "wilcoxon"
     # Create differential analysis object
     da = DifferentialAnalysis(scores, groups)
 
@@ -852,25 +1085,35 @@ def run_differential(args: argparse.Namespace) -> int:
     if args.group1 and args.group2:
         # Pairwise comparison
         logger.info(f"Running pairwise comparison: {args.group1} vs {args.group2}")
-        result = da.compare_groups(args.group1, args.group2, method=args.method)
+        result = da.compare_groups(args.group1, args.group2, method=method)
         output_file = args.output / f"differential_{args.group1}_vs_{args.group2}.csv"
     elif len(unique_groups) == 2:
         # Auto pairwise for 2 groups
         g1, g2 = sorted(unique_groups)
-        logger.info(f"Running pairwise comparison: {g1} vs {g2}")
-        result = da.compare_groups(g1, g2, method=args.method)
+        logger.info(
+            f"Running pairwise comparison: {g1} vs {g2} (alphabetical; "
+            f"positive effects = higher in {g1}; use --group1/--group2 to choose)"
+        )
+        result = da.compare_groups(g1, g2, method=method)
         output_file = args.output / f"differential_{g1}_vs_{g2}.csv"
-    elif args.method in ["kruskal", "anova"]:
+    elif method in ["kruskal", "anova"]:
         # Multi-group comparison
-        logger.info(f"Running multi-group comparison ({args.method})")
-        result = da.compare_multiple_groups(method=args.method)
+        logger.info(f"Running multi-group comparison ({method})")
+        result = da.compare_multiple_groups(method=method)
         output_file = args.output / "differential_multigroup.csv"
     else:
         # Default to all pairwise
         logger.info("Running all pairwise comparisons")
-        result = da.all_pairwise_comparisons(method=args.method)
+        result = da.all_pairwise_comparisons(method=method)
         output_file = args.output / "differential_all_pairwise.csv"
 
+    return _finish_differential(args, result, output_file)
+
+
+def _finish_differential(
+    args: argparse.Namespace, result: pd.DataFrame, output_file: Path
+) -> int:
+    """Report, save and plot differential results (shared by all test modes)."""
     # Filter significant results
     if "padj_bh" in result.columns:
         n_significant = (result["padj_bh"] < args.fdr_threshold).sum()
@@ -884,13 +1127,21 @@ def run_differential(args: argparse.Namespace) -> int:
     # Generate volcano plot if requested
     if args.plot and "log2fc" in result.columns and "padj_bh" in result.columns:
         logger.info("Generating volcano plot...")
+        # Cohen's d is the COMPASS effect measure; ratios of scores are not
+        if "cohens_d" in result.columns:
+            effect_col, effect_threshold = "cohens_d", args.effect_threshold
+            effect_label = "Cohen's d (group1 vs group2)"
+        else:
+            effect_col, effect_threshold = "log2fc", args.log2fc_threshold
+            effect_label = "log2 Fold Change"
 
         if args.interactive:
             from cellmetpro.visualization import plot_volcano_interactive
 
             plot_volcano_interactive(
                 result,
-                log2fc_threshold=args.log2fc_threshold,
+                log2fc_col=effect_col,
+                log2fc_threshold=effect_threshold,
                 pvalue_threshold=args.fdr_threshold,
                 save=str(args.output / "volcano_plot.html"),
             )
@@ -906,7 +1157,9 @@ def run_differential(args: argparse.Namespace) -> int:
 
             plot_volcano(
                 result,
-                log2fc_threshold=args.log2fc_threshold,
+                log2fc_col=effect_col,
+                log2fc_threshold=effect_threshold,
+                xlabel=effect_label,
                 pvalue_threshold=args.fdr_threshold,
                 save=str(args.output / "volcano_plot.png"),
             )
@@ -1065,6 +1318,7 @@ def run_pathway(args: argparse.Namespace) -> int:
     from cellmetpro.analysis.pathway import (
         GOEnrichmentAnalyzer,
         load_go_annotations_from_gaf,
+        load_go_obo,
         subsystem_enrichment,
     )
     from cellmetpro.models import get_subsystem_reactions, load_gem
@@ -1168,8 +1422,17 @@ def run_pathway(args: argparse.Namespace) -> int:
             go_annotations = load_go_annotations_from_gaf(str(args.go_annotations))
             logger.info(f"Loaded {len(go_annotations)} GO annotations")
 
+            go_dag = None
+            if args.go_obo is not None:
+                go_dag = load_go_obo(args.go_obo)
+            else:
+                logger.warning(
+                    "No --go-obo given: GO annotations are not propagated to "
+                    "parent terms, so broad terms are under-counted."
+                )
+
             # Create GO enrichment analyzer
-            analyzer = GOEnrichmentAnalyzer(model, go_annotations)
+            analyzer = GOEnrichmentAnalyzer(model, go_annotations, go_dag=go_dag)
 
             # Map namespace argument to GO namespace codes
             namespace_map = {
@@ -1347,6 +1610,21 @@ def run_batch_correct(args: argparse.Namespace) -> int:
     scores_aligned = scores[common_cells]
     batch_aligned = batch_labels[common_cells]
 
+    covariates = None
+    if args.covariates:
+        missing = [c for c in args.covariates if c not in batch_df.columns]
+        if missing or "cell_id" not in batch_df.columns:
+            logger.error(
+                f"--covariates needs a 'cell_id' column and columns {missing} "
+                f"in the batches file"
+            )
+            return 1
+        cov_df = batch_df.set_index("cell_id")[args.covariates]
+        cov_df.index = batch_labels.index  # same (possibly stripped) barcodes
+        covariates = cov_df.loc[common_cells]
+        if args.method != "combat":
+            logger.warning("--covariates is only used by --method combat")
+
     unique_batches = batch_aligned.unique()
     logger.info(f"Batches: {list(unique_batches)}")
 
@@ -1369,7 +1647,7 @@ def run_batch_correct(args: argparse.Namespace) -> int:
             logger.error("harmonypy not installed. Install with: pip install harmonypy")
             return 1
     elif args.method == "combat":
-        corrected = combat_correct(scores_aligned, batch_aligned)
+        corrected = combat_correct(scores_aligned, batch_aligned, covariates=covariates)
     else:  # center
         corrected = center_batches(scores_aligned, batch_aligned)
 
@@ -1434,14 +1712,30 @@ def run_trajectory(args: argparse.Namespace) -> int:
     # Create output directory
     args.output.mkdir(parents=True, exist_ok=True)
 
-    # Compute pseudotime
-    logger.info(f"Computing pseudotime (method: {args.method})...")
-    pseudotime = compute_pseudotime(
-        scores,
-        root_cell=args.root_cell,
-        method=args.method,
-    )
-    logger.info(f"Pseudotime computed for {len(pseudotime)} cells")
+    if args.pseudotime is not None:
+        pt_in = pd.read_csv(args.pseudotime)
+        pseudotime = pd.Series(
+            pt_in["pseudotime"].values, index=pt_in["cell_id"], name="pseudotime"
+        )
+        common = scores.columns.intersection(pseudotime.index)
+        if len(common) == 0:
+            logger.error("No cells in common between scores and --pseudotime")
+            return 1
+        scores, pseudotime = scores[common], pseudotime[common]
+        logger.info(f"Using external pseudotime for {len(common)} cells")
+    else:
+        logger.info(f"Computing pseudotime (method: {args.method})...")
+        if args.differential:
+            logger.warning(
+                "Pseudotime is derived from the same scores it is tested "
+                "against (circular); prefer --pseudotime from the transcriptome."
+            )
+        pseudotime = compute_pseudotime(
+            scores,
+            root_cell=args.root_cell,
+            method=args.method,
+        )
+        logger.info(f"Pseudotime computed for {len(pseudotime)} cells")
 
     # Save pseudotime
     pt_df = pd.DataFrame({"cell_id": pseudotime.index, "pseudotime": pseudotime.values})

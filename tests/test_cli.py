@@ -192,6 +192,53 @@ class TestCLI:
         assert (output_dir / "reaction_penalties.parquet").exists()
         assert (output_dir / "reaction_scores.parquet").exists()
 
+    def test_run_with_gene_map(self, tmp_h5ad, tmp_model_json, tmp_path):
+        """--gene-map renames expression genes before matching the model."""
+        from cellmetpro.cli import main
+
+        gene_map = tmp_path / "orth.csv"
+        gene_map.write_text(
+            "data_id,model_id\n" + "".join(f"GENE{i},gene{i}\n" for i in range(1, 6))
+        )
+        output_dir = tmp_path / "results_map"
+        result = main(
+            [
+                "run",
+                str(tmp_h5ad),
+                "-m",
+                str(tmp_model_json),
+                "-o",
+                str(output_dir),
+                "--gene-map",
+                str(gene_map),
+            ]
+        )
+        assert result == 0
+        with open(output_dir / "config.json") as f:
+            assert json.load(f)["gene_map"] == str(gene_map)
+
+    def test_run_with_unmatched_gene_map_fails(
+        self, tmp_h5ad, tmp_model_json, tmp_path
+    ):
+        """A gene map sharing no IDs with the data is an error."""
+        from cellmetpro.cli import main
+
+        gene_map = tmp_path / "orth.csv"
+        gene_map.write_text("a,b\nFOO,gene1\n")
+        result = main(
+            [
+                "run",
+                str(tmp_h5ad),
+                "-m",
+                str(tmp_model_json),
+                "-o",
+                str(tmp_path / "out"),
+                "--gene-map",
+                str(gene_map),
+            ]
+        )
+        assert result == 1
+
     def test_run_analysis_with_microclustering(
         self, tmp_h5ad, tmp_model_json, tmp_path
     ):
@@ -221,6 +268,111 @@ class TestCLI:
         with open(output_dir / "config.json") as f:
             config = json.load(f)
         assert config["microcluster"] is True
+
+    def test_run_microcluster_exchange_h5ad(self, tmp_h5ad, tmp_model_json, tmp_path):
+        """Exchange scores are unpooled to cells (not silently NaN) in h5ad."""
+        import anndata as ad
+        import numpy as np
+
+        from cellmetpro.cli import main
+
+        output_dir = tmp_path / "results_mc_ex"
+        result = main(
+            [
+                "run",
+                str(tmp_h5ad),
+                "-m",
+                str(tmp_model_json),
+                "-o",
+                str(output_dir),
+                "--microcluster",
+                "--cells-per-cluster",
+                "2",
+                "--compute-exchange",
+                "--output-format",
+                "h5ad",
+            ]
+        )
+
+        assert result == 0
+        out = ad.read_h5ad(output_dir / "compass_results.h5ad")
+        uptake = out.obsm["X_compass_uptake"]
+        assert uptake.shape[0] == out.n_obs
+        assert np.isfinite(uptake).any()
+
+    def test_microcluster_then_differential_at_cluster_level(
+        self, tmp_path, tmp_model_json
+    ):
+        """run --microcluster writes assignments; differential collapses on them."""
+        import anndata as ad
+        import numpy as np
+        import pandas as pd
+
+        from cellmetpro.cli import main
+
+        rng = np.random.default_rng(0)
+        cells = [f"cell{i}" for i in range(12)]
+        X = rng.random((12, 5)) * 100
+        X[6:, 0] += 300  # group B expresses gene1 (R1, R3) much more
+        adata = ad.AnnData(
+            X,
+            obs=pd.DataFrame(index=cells),
+            var=pd.DataFrame(index=[f"GENE{i}" for i in range(1, 6)]),
+        )
+        h5ad = tmp_path / "in.h5ad"
+        adata.write_h5ad(h5ad)
+
+        run_dir = tmp_path / "run"
+        assert (
+            main(
+                [
+                    "run",
+                    str(h5ad),
+                    "-m",
+                    str(tmp_model_json),
+                    "-o",
+                    str(run_dir),
+                    "--microcluster",
+                    "--cells-per-cluster",
+                    "3",
+                ]
+            )
+            == 0
+        )
+        mc = pd.read_csv(run_dir / "microclusters.csv")
+        assert set(mc["cell_id"]) == set(cells)
+
+        groups = tmp_path / "groups.csv"
+        pd.DataFrame({"cell_id": cells, "group": ["A"] * 6 + ["B"] * 6}).to_csv(
+            groups, index=False
+        )
+        diff_dir = tmp_path / "diff"
+        assert (
+            main(
+                [
+                    "differential",
+                    str(run_dir / "reaction_scores.csv"),
+                    str(groups),
+                    "-o",
+                    str(diff_dir),
+                    "--microclusters",
+                    str(run_dir / "microclusters.csv"),
+                ]
+            )
+            == 0
+        )
+        assert (diff_dir / "differential_A_vs_B.csv").exists()
+
+    def test_run_rejects_seurat_scale_data(self, tmp_path, tmp_model_json):
+        """scale.data (z-scores) must be refused before loading."""
+        from cellmetpro.cli import main
+
+        rds = tmp_path / "obj.rds"
+        rds.write_bytes(b"")
+        result = main(
+            ["run", str(rds), "-m", str(tmp_model_json), "--slot", "scale.data"]
+        )
+        assert result == 1
 
     def test_info_with_model_file(self, tmp_model_json, capsys):
         """Test info command with model file."""
@@ -600,6 +752,97 @@ class TestDifferentialIntegration:
         assert exit_code == 0
         # Check plot file exists
         assert (output_dir / "volcano_plot.png").exists()
+
+    def test_differential_pseudobulk_by_sample(self, mock_scores_file, tmp_path):
+        """--sample-col tests one observation per donor (pseudobulk)."""
+        import pandas as pd
+
+        from cellmetpro.cli import main
+
+        cells = [f"cell_{i}" for i in range(20)]
+        groups_path = tmp_path / "groups_donor.csv"
+        pd.DataFrame(
+            {
+                "cell_id": cells,
+                "donor": [f"d{i // 4}" for i in range(20)],  # 5 donors x 4 cells
+                "group": ["A"] * 8 + ["B"] * 12,  # A: d0,d1  B: d2,d3,d4
+            }
+        ).to_csv(groups_path, index=False)
+        output_dir = tmp_path / "pb"
+
+        exit_code = main(
+            [
+                "differential",
+                str(mock_scores_file),
+                str(groups_path),
+                "-o",
+                str(output_dir),
+                "--sample-col",
+                "donor",
+                "--plot",
+            ]
+        )
+
+        assert exit_code == 0
+        result = pd.read_csv(output_dir / "differential_pseudobulk_A_vs_B.csv")
+        assert set(result["group1_n_samples"]) == {2}
+        assert set(result["group2_n_samples"]) == {3}
+        assert "cohens_d" in result.columns
+        assert (output_dir / "volcano_plot.png").exists()
+
+    def test_differential_pseudobulk_rejects_mixed_sample(
+        self, mock_scores_file, tmp_path
+    ):
+        """A donor spanning both groups is an error, not a silent mix."""
+        import pandas as pd
+
+        from cellmetpro.cli import main
+
+        cells = [f"cell_{i}" for i in range(20)]
+        groups_path = tmp_path / "groups_bad.csv"
+        pd.DataFrame(
+            {
+                "cell_id": cells,
+                "group": ["A"] * 10 + ["B"] * 10,
+                "donor": [f"d{i // 3}" for i in range(20)],  # d3 spans A and B
+            }
+        ).to_csv(groups_path, index=False)
+
+        exit_code = main(
+            [
+                "differential",
+                str(mock_scores_file),
+                str(groups_path),
+                "-o",
+                str(tmp_path / "pb"),
+                "--sample-col",
+                "donor",
+            ]
+        )
+        assert exit_code == 1
+
+    def test_differential_missing_sample_col(self, mock_scores_file, tmp_path):
+        """Unknown --sample-col fails with exit code 1."""
+        import pandas as pd
+
+        from cellmetpro.cli import main
+
+        groups_path = tmp_path / "g.csv"
+        pd.DataFrame(
+            {"cell_id": [f"cell_{i}" for i in range(20)], "group": ["A"] * 20}
+        ).to_csv(groups_path, index=False)
+        exit_code = main(
+            [
+                "differential",
+                str(mock_scores_file),
+                str(groups_path),
+                "-o",
+                str(tmp_path / "pb"),
+                "--sample-col",
+                "donor",
+            ]
+        )
+        assert exit_code == 1
 
     def test_differential_missing_file(self, tmp_path):
         """Test differential command with missing file."""

@@ -29,6 +29,8 @@ class _StubConfig:
     lambda_penalty: float = 0.0
     n_neighbors: int = 30
     solver: str = "glpk"
+    exchange_limit: float = 1000.0
+    gene_id_source: str = "auto"
 
 
 @dataclass
@@ -209,6 +211,19 @@ def test_store_compass_result_with_exchange_scores(adata, cells, reactions):
     assert "X_compass_uptake" in adata.obsm
     assert "X_compass_secretion" in adata.obsm
     assert adata.obsm["X_compass_uptake"].shape == (len(cells), 2)
+
+
+def test_store_compass_result_exchange_not_unpooled_raises(adata, compass_result):
+    """Exchange scores still at microcluster level must not become silent NaN."""
+    rng = np.random.default_rng(3)
+    compass_result.uptake_scores = pd.DataFrame(
+        rng.random((2, 3)),
+        index=["M1", "M2"],
+        columns=["cluster_0", "cluster_1", "cluster_2"],
+    )
+
+    with pytest.raises(ValueError, match="uptake"):
+        store_compass_result(adata, compass_result)
 
 
 def test_store_compass_result_no_exchange_scores_absent(adata, compass_result):

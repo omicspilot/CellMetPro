@@ -4,14 +4,24 @@ COMPASS (Characterizing Cell states through metabolic Profiling of the
 Transcriptome) integrates scRNA-seq data with genome-scale metabolic
 models to infer metabolic activity at single-cell resolution.
 
-This implementation uses COBRApy for constraint-based modeling, providing
-an open-source alternative to the original Gurobi-based implementation.
+This implementation uses COBRApy/optlang and follows the reference
+implementation (YosefLab/Compass):
 
-Optimized for large datasets with:
-- Vectorized GPR evaluation with caching
-- Pre-computed max fluxes (cell-independent)
-- Batch processing for memory efficiency
-- Improved parallel execution
+1. **Reaction expression** — GPR rules are evaluated on *linear-scale*
+   normalized expression (AND = min, OR = sum). Reactions without a GPR,
+   and AND-clauses with a missing gene, have undefined expression.
+2. **Penalties** — ``E = log2(expr + 1)`` (undefined → 0) and
+   ``penalty = (1 - λ) / (1 + E) + λ / (1 + E_neighbors)``. Penalties are
+   absolute (not rescaled per dataset); reactions without expression
+   evidence get the maximum penalty of 1.
+3. **Scores** — every reaction is split into a forward (``<id>``) and a
+   reverse (``<id>_neg``) direction. For each direction that can carry flux:
+   maximize its flux, constrain it to ``β × max`` and minimize the total
+   penalty ``Σ penalty_r × (v_r⁺ + v_r⁻)`` over *all* reactions.
+   The score is that minimum: **higher = less consistent with expression**.
+4. Directions that cannot carry flux (blocked) or whose LP fails are NaN.
+   (The reference implementation reports 0 for blocked reactions, which
+   would read as "maximally consistent".)
 
 References:
     Wagner et al. (2021) "Metabolic modeling of single Th17 cells reveals
@@ -22,10 +32,11 @@ from __future__ import annotations
 
 import logging
 import re
+import warnings
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -47,7 +58,10 @@ logger = logging.getLogger(__name__)
 # COMPASS algorithm constants
 BETA = 0.95  # Fraction of maximum flux to maintain during optimization
 EXCHANGE_LIMIT = 1000.0  # Maximum flux for exchange reactions
-PENALTY_EPSILON = 1e-6  # Small value to avoid division by zero
+REVERSE_SUFFIX = "_neg"  # Score ID suffix for the reverse direction
+BLOCKED_TOL = 1e-9  # Max flux below this means the direction is blocked
+PCA_COMPONENTS = 20  # As in the reference penalty smoothing
+LOW_MATCH_RATE = 0.5  # Warn when fewer model genes than this are found
 
 
 @dataclass
@@ -59,28 +73,45 @@ class CompassConfig:
     beta : float
         Fraction of maximum flux to maintain (default: 0.95).
     exchange_limit : float
-        Maximum flux for exchange reactions (default: 1000.0).
+        Exchange (boundary) reaction bounds are clamped to
+        ``[-exchange_limit, exchange_limit]`` before scoring.
     and_function : str
         Function for AND operations in GPR: 'min', 'mean', 'median'.
+        'min' propagates missing genes (a missing subunit makes the reaction
+        expression undefined); 'mean'/'median' treat missing genes as zero.
     or_function : str
         Function for OR operations in GPR: 'max', 'sum', 'mean'.
+        Missing isozymes are ignored for 'max'/'sum' and count as zero for
+        'mean'.
     lambda_penalty : float
-        Weight for penalty smoothing (0 to 1). Higher values give more weight
-        to neighborhood-based penalties.
+        Weight for neighborhood penalty smoothing (0 to 1).
     n_neighbors : int
         Number of neighbors for KNN-based penalty smoothing.
     n_processes : int
         Number of parallel processes for computation.
     solver : str
-        LP solver to use ('glpk', 'cplex', 'gurobi').
+        LP solver: ``"auto"`` (default: HiGHS if installed, else GLPK),
+        ``"highs"`` (alias of optlang's ``"hybrid"`` interface), ``"glpk"``,
+        ``"cplex"``, ``"gurobi"``, ... Results are solver-independent; HiGHS
+        is ~8x faster than GLPK on genome-scale models.
+    select_subsystems : list of str, optional
+        Score only reactions in these subsystems (case-insensitive). The LP
+        still uses the whole model; this only reduces the number of LPs.
+        Default: score every reaction (reference COMPASS behaviour).
+    select_reactions : list of str, optional
+        Score only these reaction IDs (combined with ``select_subsystems``
+        as a union).
+    gene_id_source : str
+        Model gene field matched against expression gene names: 'id', 'name',
+        an annotation key (e.g. 'hgnc.symbol', 'ncbigene', 'ensembl'), or
+        'auto' (default) to use whichever matches the most genes.
     batch_size : int
-        Number of cells to process per batch (for memory efficiency).
-        Set to 0 for no batching.
+        Number of cells per logged batch in sequential mode (0 = one batch).
     cache_max_fluxes : bool
-        Whether to pre-compute and cache max fluxes (recommended for
-        large datasets as max flux is cell-independent).
+        Deprecated, no effect: max fluxes are cell-independent and always
+        computed once.
     precompute_gpr : bool
-        Whether to pre-parse GPR rules for faster evaluation.
+        Deprecated, no effect: GPR rules are always parsed once.
     show_progress : bool
         Whether to show progress bars for long-running operations.
     """
@@ -92,55 +123,141 @@ class CompassConfig:
     lambda_penalty: float = 0.0
     n_neighbors: int = 30
     n_processes: int = 1
-    solver: str = "glpk"
+    solver: str = "auto"
+    gene_id_source: str = "auto"
+    select_subsystems: list[str] | None = None
+    select_reactions: list[str] | None = None
     batch_size: int = 100
     cache_max_fluxes: bool = True
     precompute_gpr: bool = True
     show_progress: bool = True
 
+    def __post_init__(self) -> None:
+        if not 0.0 < self.beta <= 1.0:
+            raise ValueError(f"beta must be in (0, 1], got {self.beta}")
+        if not 0.0 <= self.lambda_penalty <= 1.0:
+            raise ValueError(
+                f"lambda_penalty must be in [0, 1], got {self.lambda_penalty}"
+            )
+        if self.exchange_limit <= 0:
+            raise ValueError(
+                f"exchange_limit must be positive, got {self.exchange_limit}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Solver selection
+# ---------------------------------------------------------------------------
+
+# cobra/optlang interface name -> key in optlang.available_solvers
+SOLVER_BACKENDS = {
+    "hybrid": "HIGHS",  # HiGHS for LPs (optlang also needs osqp for this interface)
+    "glpk": "GLPK",
+    "cplex": "CPLEX",
+    "gurobi": "GUROBI",
+    "mosek": "MOSEK",
+    "scipy": "SCIPY",
+}
+SOLVER_ALIASES = {"highs": "hybrid", "highspy": "hybrid"}
+AUTO_SOLVER_ORDER = ("hybrid", "glpk")
+
+
+def resolve_solver(name: str) -> str:
+    """Translate a solver choice into an installed cobra solver interface.
+
+    ``"auto"`` picks the first available of HiGHS and GLPK. An explicit
+    choice must be installed, otherwise a ``ValueError`` lists the options.
+    """
+    import optlang
+
+    available = {
+        interface
+        for interface, key in SOLVER_BACKENDS.items()
+        if optlang.available_solvers.get(key)
+    }
+    choice = name.lower()
+    if choice == "auto":
+        for interface in AUTO_SOLVER_ORDER:
+            if interface in available:
+                if interface != "hybrid":
+                    logger.warning(
+                        "HiGHS not available (pip install highspy osqp); using "
+                        "GLPK, which is ~8x slower on genome-scale models"
+                    )
+                return interface
+        raise ValueError("No LP solver available: install highspy and osqp")
+    choice = SOLVER_ALIASES.get(choice, choice)
+    if choice not in available:
+        raise ValueError(
+            f"Solver '{name}' is not installed. Available: "
+            f"{sorted(available) or 'none'} (use 'auto', 'highs' or 'glpk')"
+        )
+    return choice
+
+
+# ---------------------------------------------------------------------------
+# GPR parsing and evaluation
+# ---------------------------------------------------------------------------
+
+
+def _nan_as_zero(func: Callable) -> Callable:
+    """Wrap an aggregation so that missing (NaN) values count as zero."""
+
+    def wrapped(values: np.ndarray, axis: int = 0) -> np.ndarray:
+        return np.asarray(func(np.nan_to_num(values, nan=0.0), axis=axis))
+
+    return wrapped
+
+
+def _nansum_keep_all_nan(values: np.ndarray, axis: int = 0) -> np.ndarray:
+    """Sum ignoring NaN; NaN only where every value is NaN."""
+    total = np.nansum(values, axis=axis)
+    return np.where(np.isnan(values).all(axis=axis), np.nan, total)
+
+
+def _nanmax_quiet(values: np.ndarray, axis: int = 0) -> np.ndarray:
+    """Max ignoring NaN, without the all-NaN RuntimeWarning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.asarray(np.nanmax(values, axis=axis))
+
+
+AND_FUNCTIONS: dict[str, Callable] = {
+    "min": np.min,  # NaN-propagating, as in the reference implementation
+    "mean": _nan_as_zero(np.mean),
+    "median": _nan_as_zero(np.median),
+}
+OR_FUNCTIONS: dict[str, Callable] = {
+    "sum": _nansum_keep_all_nan,
+    "max": _nanmax_quiet,
+    "mean": _nan_as_zero(np.mean),
+}
+
 
 class ParsedGPR:
     """Pre-parsed GPR rule for efficient vectorized evaluation.
 
-    This class parses a GPR rule once and stores it in a form that
-    allows fast vectorized evaluation across many cells.
+    The rule is parsed once into a tree of ``("AND"|"OR", children)`` tuples
+    with gene names as leaves; evaluation is vectorized across cells.
+    Gene names are upper-cased (matching is case-insensitive).
     """
 
-    __slots__ = ("rule", "genes", "tree", "_gene_indices")
+    __slots__ = ("rule", "genes", "tree")
 
     def __init__(self, rule: str) -> None:
-        """Parse a GPR rule string.
-
-        Parameters
-        ----------
-        rule : str
-            GPR rule like "GENE1 and (GENE2 or GENE3)".
-        """
         self.rule = rule.strip().upper() if rule else ""
         self.genes: list[str] = []
         self.tree: tuple | str | None = None
-        self._gene_indices: dict[str, int] = {}
-
         if self.rule:
             self._parse()
 
     def _parse(self) -> None:
-        """Parse the rule into a tree structure."""
-        # Extract all gene names by removing keywords and splitting
-        # Replace AND/OR with spaces, remove parentheses, then split
-        cleaned = re.sub(r"\b(AND|OR)\b", " ", self.rule, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\b(AND|OR)\b", " ", self.rule)
         cleaned = cleaned.replace("(", " ").replace(")", " ")
-
-        # Extract unique gene names (non-empty tokens)
-        tokens = cleaned.split()
-        self.genes = [t for t in tokens if t and t.upper() not in ("AND", "OR")]
-        self._gene_indices = {g: i for i, g in enumerate(self.genes)}
-
-        # Build tree
+        self.genes = list(dict.fromkeys(cleaned.split()))
         self.tree = self._parse_rule(self.rule)
 
     def _parse_rule(self, rule: str) -> tuple | str:
-        """Recursively parse rule into tree."""
         rule = rule.strip()
 
         # Remove matching outer parentheses
@@ -155,44 +272,43 @@ class ParsedGPR:
                 if depth == 0 and i < len(rule) - 2:
                     matching = False
                     break
-            if matching:
-                rule = rule[1:-1].strip()
-            else:
+            if not matching:
                 break
+            rule = rule[1:-1].strip()
 
-        # Split at OR (lowest precedence)
+        # OR has the lowest precedence
         or_parts = self._split_at_operator(rule, " OR ")
         if len(or_parts) > 1:
             return ("OR", tuple(self._parse_rule(p) for p in or_parts))
 
-        # Split at AND
         and_parts = self._split_at_operator(rule, " AND ")
         if len(and_parts) > 1:
             return ("AND", tuple(self._parse_rule(p) for p in and_parts))
 
-        # Base case: single gene
         return rule.strip()
 
-    def _split_at_operator(self, rule: str, operator: str) -> list[str]:
-        """Split at operator respecting parentheses."""
+    @staticmethod
+    def _split_at_operator(rule: str, operator: str) -> list[str]:
+        """Split at a top-level operator, respecting parentheses."""
         parts = []
         current = ""
         depth = 0
         i = 0
         while i < len(rule):
-            if rule[i] == "(":
+            char = rule[i]
+            if char == "(":
                 depth += 1
-                current += rule[i]
-            elif rule[i] == ")":
+                current += char
+            elif char == ")":
                 depth -= 1
-                current += rule[i]
-            elif depth == 0 and rule[i:].upper().startswith(operator):
+                current += char
+            elif depth == 0 and rule.startswith(operator, i):
                 if current.strip():
                     parts.append(current.strip())
                 current = ""
                 i += len(operator) - 1
             else:
-                current += rule[i]
+                current += char
             i += 1
         if current.strip():
             parts.append(current.strip())
@@ -205,27 +321,26 @@ class ParsedGPR:
         and_func: Callable,
         or_func: Callable,
     ) -> np.ndarray:
-        """Evaluate GPR rule using vectorized operations.
+        """Evaluate the rule for every cell.
 
         Parameters
         ----------
         expression_matrix : np.ndarray
             Expression matrix (genes x cells).
         gene_to_idx : dict
-            Mapping from gene name to row index in expression_matrix.
-        and_func : callable
-            Function for AND operations.
-        or_func : callable
-            Function for OR operations.
+            Upper-case gene name → row index in ``expression_matrix``.
+        and_func, or_func : callable
+            Aggregations applied along axis 0 of the stacked child values.
 
         Returns
         -------
         np.ndarray
-            Expression values for each cell.
+            Reaction expression per cell; NaN where undefined (no rule, or
+            missing genes that the aggregation does not ignore).
         """
-        if not self.rule or self.tree is None:
-            return np.zeros(expression_matrix.shape[1])
-
+        n_cells = expression_matrix.shape[1]
+        if self.tree is None:
+            return np.full(n_cells, np.nan)
         return self._evaluate_tree(
             self.tree, expression_matrix, gene_to_idx, and_func, or_func
         )
@@ -238,25 +353,159 @@ class ParsedGPR:
         and_func: Callable,
         or_func: Callable,
     ) -> np.ndarray:
-        """Recursively evaluate the parsed tree."""
         if isinstance(tree, str):
-            # Base case: gene name
-            if tree in gene_to_idx:
-                return np.asarray(expr[gene_to_idx[tree]])
-            return np.zeros(expr.shape[1])
+            idx = gene_to_idx.get(tree)
+            if idx is None:
+                return np.full(expr.shape[1], np.nan)
+            return np.asarray(expr[idx], dtype=float)
 
         op, children = tree
+        if op == "OR":
+            # Several model genes can resolve to one expression row (e.g.
+            # Recon3D lists transcripts 26_AT1 / 26_AT2 of one gene): count
+            # each measured gene once, or OR = sum would double it.
+            seen: set[int] = set()
+            unique = []
+            for child in children:
+                idx = gene_to_idx.get(child) if isinstance(child, str) else None
+                if idx is not None:
+                    if idx in seen:
+                        continue
+                    seen.add(idx)
+                unique.append(child)
+            children = tuple(unique)
         child_values = np.array(
             [
                 self._evaluate_tree(c, expr, gene_to_idx, and_func, or_func)
                 for c in children
             ]
         )
+        func = or_func if op == "OR" else and_func
+        return np.asarray(func(child_values, axis=0))
 
-        if op == "OR":
-            return np.asarray(or_func(child_values, axis=0))
-        else:  # AND
-            return np.asarray(and_func(child_values, axis=0))
+
+# ---------------------------------------------------------------------------
+# LP helpers (module level so worker processes can use them)
+# ---------------------------------------------------------------------------
+
+
+class Direction(NamedTuple):
+    """One scorable direction of a reaction."""
+
+    score_id: str  # row label in the output
+    reaction_id: str  # reaction in the model
+    sign: int  # +1 forward, -1 reverse
+
+
+def reaction_directions(reaction: cobra.Reaction) -> list[Direction]:
+    """Directions a reaction's bounds allow (forward if ub > 0, reverse if lb < 0)."""
+    directions = []
+    if reaction.upper_bound > 0:
+        directions.append(Direction(reaction.id, reaction.id, 1))
+    if reaction.lower_bound < 0:
+        directions.append(Direction(reaction.id + REVERSE_SUFFIX, reaction.id, -1))
+    return directions
+
+
+def _max_direction_flux(model: cobra.Model, direction: Direction) -> float:
+    """Maximum flux a direction can carry (0 if blocked or infeasible)."""
+    rxn = model.reactions.get_by_id(direction.reaction_id)
+    with model:
+        model.objective = model.problem.Objective(
+            direction.sign * rxn.flux_expression, direction="max"
+        )
+        value = model.slim_optimize(error_value=np.nan)
+    if not np.isfinite(value) or value < BLOCKED_TOL:
+        return 0.0
+    return float(value)
+
+
+def _set_penalty_objective(model: cobra.Model, penalties: dict[str, float]) -> None:
+    """Objective: minimize Σ penalty_r × (forward_r + reverse_r)."""
+    from optlang.symbolics import Zero
+
+    coefficients = {}
+    for rxn in model.reactions:
+        penalty = penalties.get(rxn.id)
+        if penalty is None or not np.isfinite(penalty):
+            continue
+        coefficients[rxn.forward_variable] = penalty
+        coefficients[rxn.reverse_variable] = penalty
+
+    model.objective = model.problem.Objective(Zero, direction="min", sloppy=True)
+    model.objective.set_linear_coefficients(coefficients)
+
+
+def _score_cell(
+    model: cobra.Model,
+    penalties: dict[str, float],
+    directions: list[Direction],
+    max_fluxes: dict[str, float],
+    beta: float,
+) -> dict[str, float]:
+    """COMPASS scores of one cell for the given directions.
+
+    For each direction: force its flux to ``beta × max`` and return the
+    minimum total penalty. Blocked directions and failed solves are NaN.
+    """
+    _set_penalty_objective(model, penalties)
+
+    scores: dict[str, float] = {}
+    for direction in directions:
+        max_flux = max_fluxes.get(direction.score_id, 0.0)
+        if max_flux < BLOCKED_TOL:
+            scores[direction.score_id] = np.nan
+            continue
+
+        rxn = model.reactions.get_by_id(direction.reaction_id)
+        target = beta * max_flux
+        try:
+            with model:
+                if direction.sign > 0:
+                    rxn.lower_bound = max(rxn.lower_bound, target)
+                else:
+                    rxn.upper_bound = min(rxn.upper_bound, -target)
+                value = model.slim_optimize(error_value=np.nan)
+        except Exception as exc:  # solver/bound errors must not abort the run
+            logger.warning(f"Optimization failed for {direction.score_id}: {exc}")
+            value = np.nan
+        scores[direction.score_id] = float(value)
+
+    return scores
+
+
+def _score_batch_worker(
+    model_json: str,
+    solver: str,
+    batch_penalties: dict[str, dict[str, float]],
+    directions: list[Direction],
+    max_fluxes: dict[str, float],
+    beta: float,
+) -> dict[str, dict[str, float]]:
+    """Worker process: rebuild the model once, then score a batch of cells."""
+    import cobra
+
+    model = cobra.io.from_json(model_json)
+    model.solver = solver
+    return {
+        cell: _score_cell(model, penalties, directions, max_fluxes, beta)
+        for cell, penalties in batch_penalties.items()
+    }
+
+
+def _progress() -> Progress:
+    return Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        TaskProgressColumn(),
+        transient=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Results and scorer
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -266,13 +515,17 @@ class CompassResult:
     Attributes
     ----------
     reaction_penalties : pd.DataFrame
-        Reaction penalty scores (reactions x cells). Higher = less likely active.
+        Reaction penalties (reactions x cells), in [0, 1].
+        Higher = less expression support.
     reaction_scores : pd.DataFrame
-        Reaction consistency scores after optimization (reactions x cells).
+        COMPASS scores (reaction directions x cells): minimum total penalty
+        needed to carry ``beta × max`` flux. Higher = less consistent with
+        expression. Rows are ``<id>`` (forward) and ``<id>_neg`` (reverse);
+        NaN for blocked directions or failed solves.
     uptake_scores : pd.DataFrame | None
-        Metabolite uptake scores (metabolites x cells).
+        Metabolite uptake scores (metabolites x cells), same convention.
     secretion_scores : pd.DataFrame | None
-        Metabolite secretion scores (metabolites x cells).
+        Metabolite secretion scores (metabolites x cells), same convention.
     config : CompassConfig
         Configuration used for the analysis.
     """
@@ -287,35 +540,23 @@ class CompassResult:
 class CompassScorer:
     """Compute metabolic reaction scores using the COMPASS algorithm.
 
-    COMPASS evaluates the consistency of each metabolic reaction with
-    a cell's gene expression profile. It uses constraint-based modeling
-    to determine which reactions are feasible given expression data.
-
     Parameters
     ----------
     model : cobra.Model
-        A genome-scale metabolic model (GEM).
+        A genome-scale metabolic model (GEM). It is copied, never modified.
     gene_expression : pd.DataFrame | ad.AnnData
-        Gene expression matrix. If DataFrame: genes x cells.
-        If AnnData: cells x genes (will be transposed internally).
+        **Linear-scale** normalized expression (e.g. CP10k/TPM, not
+        log-transformed). DataFrame: genes x cells; AnnData: cells x genes.
     config : CompassConfig, optional
         Configuration parameters for the algorithm.
-
-    Attributes
-    ----------
-    reaction_penalties : pd.DataFrame
-        Computed reaction penalties (reactions x cells).
-    reaction_scores : pd.DataFrame
-        Final reaction consistency scores (reactions x cells).
 
     Examples
     --------
     >>> import cobra
-    >>> from cellmetpro.core.compass import CompassScorer, CompassConfig
+    >>> from cellmetpro.core.compass import CompassScorer
     >>> model = cobra.io.read_sbml_model("model.xml")
-    >>> expression = pd.read_csv("expression.csv", index_col=0)
-    >>> scorer = CompassScorer(model, expression)
-    >>> result = scorer.score()
+    >>> expression = pd.read_csv("expression_cp10k.csv", index_col=0)
+    >>> result = CompassScorer(model, expression).score()
     >>> print(result.reaction_scores.head())
     """
 
@@ -325,1156 +566,604 @@ class CompassScorer:
         gene_expression: pd.DataFrame | ad.AnnData,
         config: CompassConfig | None = None,
     ) -> None:
-        self.model = model
         self.config = config or CompassConfig()
-        self._reaction_penalties: pd.DataFrame | None = None
-        self._reaction_scores: pd.DataFrame | None = None
+        if not self.config.cache_max_fluxes or not self.config.precompute_gpr:
+            warnings.warn(
+                "CompassConfig.cache_max_fluxes and precompute_gpr are deprecated "
+                "and have no effect.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
-        # Process gene expression input
+        self.solver: str = resolve_solver(self.config.solver)
+        self.model = self._prepare_model(model)
         self.gene_expression = self._process_expression_input(gene_expression)
+        self._validate_expression_scale()
         self.cell_names = list(self.gene_expression.columns)
         self.gene_names = list(self.gene_expression.index)
 
-        # Normalize gene names to uppercase for matching
-        self._expression_upper = self.gene_expression.copy()
-        self._expression_upper.index = self._expression_upper.index.str.upper()
-
-        # Track missing genes during GPR evaluation
+        self._reaction_penalties: pd.DataFrame | None = None
+        self._reaction_scores: pd.DataFrame | None = None
+        self._max_flux_cache: dict[str, float] = {}
         self._missing_genes: set[str] = set()
 
-        # Build gene-reaction mapping
-        self._build_gpr_mapping()
+        self._parsed_gprs: dict[str, ParsedGPR] = {
+            rxn.id: ParsedGPR(rxn.gene_reaction_rule)
+            for rxn in self.model.reactions
+            if rxn.gene_reaction_rule
+        }
+        self.gene_id_source: str = self.config.gene_id_source
+        self._gene_to_idx: dict[str, int] = self._build_gene_index()
 
-    def _process_expression_input(
-        self, expr: pd.DataFrame | ad.AnnData
-    ) -> pd.DataFrame:
-        """Convert expression input to genes x cells DataFrame."""
-        # Check if AnnData
+    # -- gene identifiers ---------------------------------------------------
+
+    @staticmethod
+    def _gene_identifiers(gene: cobra.Gene, source: str) -> list[str]:
+        """Identifiers of a model gene from one source (id, name, annotation key)."""
+        if source == "id":
+            values: object = gene.id
+        elif source == "name":
+            values = gene.name
+        else:
+            values = gene.annotation.get(source, [])
+        if isinstance(values, str):
+            values = [values]
+        return [str(v) for v in values if v]  # type: ignore[attr-defined]
+
+    def _build_gene_index(self) -> dict[str, int]:
+        """Map model gene IDs (as written in GPR rules) to expression rows.
+
+        Expression names are matched case-insensitively against the model
+        genes' ``id``, ``name`` or an annotation field (e.g. ``hgnc.symbol``,
+        ``ncbigene``, ``ensembl``). With ``gene_id_source="auto"`` the source
+        matching the most model genes is used. This does not map between
+        species: a warning is emitted when matches are mostly case-only.
+        """
+        expression_rows: dict[str, int] = {}
+        expression_names = list(self.gene_expression.index.astype(str))
+        for i, name in enumerate(expression_names):
+            expression_rows.setdefault(name.upper(), i)  # first occurrence wins
+
+        genes = list(self.model.genes)
+        case_only: dict[str, int] = {}
+
+        def index_for(source: str) -> dict[str, int]:
+            index = {}
+            n_case_only = 0
+            for gene in genes:
+                for identifier in self._gene_identifiers(gene, source):
+                    row = expression_rows.get(identifier.upper())
+                    if row is not None:
+                        index[gene.id.upper()] = row
+                        n_case_only += expression_names[row] != identifier
+                        break
+            case_only[source] = n_case_only
+            return index
+
+        source = self.config.gene_id_source
+        if source != "auto":
+            index = index_for(source)
+            self._warn_case_only_matches(len(index), case_only[source])
+            return index
+
+        annotation_keys = sorted(
+            {key for gene in genes for key in gene.annotation if key != "sbo"}
+        )
+        candidates = {c: index_for(c) for c in ["id", "name", *annotation_keys]}
+        best = max(candidates, key=lambda c: len(candidates[c]))  # ties → "id"
+        self.gene_id_source = best
+        if best != "id":
+            logger.info(
+                f"Matched expression gene names to model genes via '{best}' "
+                f"({len(candidates[best])} genes; 'id' matched "
+                f"{len(candidates['id'])})"
+            )
+        self._warn_case_only_matches(len(candidates[best]), case_only[best])
+        return candidates[best]
+
+    @staticmethod
+    def _warn_case_only_matches(n_matched: int, n_case_only: int) -> None:
+        """Warn when most matches differ in case only (likely species mismatch).
+
+        Within one species and namespace identifiers match exactly. Human
+        symbols (``ACTB``) on a mouse model (``Actb``) match only because
+        matching ignores case, and orthologs with different symbols
+        (``TP53`` / ``Trp53``) are silently lost.
+        """
+        if n_matched >= 20 and n_case_only > 0.8 * n_matched:
+            warnings.warn(
+                f"{n_case_only}/{n_matched} matched genes differ from the model "
+                f"only in letter case (e.g. human symbols on a mouse model). "
+                f"Case-insensitive matching is not orthology: map the genes "
+                f"first (cellmetpro.core.map_gene_ids / `run --gene-map`).",
+                UserWarning,
+                stacklevel=4,
+            )
+
+    # -- input handling -----------------------------------------------------
+
+    def _prepare_model(self, model: cobra.Model) -> cobra.Model:
+        """Copy the model, set the solver and clamp exchange bounds."""
+        prepared = model.copy()
+        prepared.solver = self.solver
+        limit = self.config.exchange_limit
+        for rxn in prepared.boundary:
+            rxn.bounds = (max(rxn.lower_bound, -limit), min(rxn.upper_bound, limit))
+        return prepared
+
+    @staticmethod
+    def _process_expression_input(expr: pd.DataFrame | ad.AnnData) -> pd.DataFrame:
+        """Convert expression input to a genes x cells float DataFrame."""
         try:
             import anndata as ad
 
             if isinstance(expr, ad.AnnData):
-                # AnnData is cells x genes, we need genes x cells
-                if issparse(expr.X):
-                    data = expr.X.toarray().T
-                else:
-                    data = expr.X.T
-                return pd.DataFrame(data, index=expr.var_names, columns=expr.obs_names)
+                data = expr.X.toarray().T if issparse(expr.X) else np.asarray(expr.X).T
+                return pd.DataFrame(
+                    data, index=expr.var_names, columns=expr.obs_names, dtype=float
+                )
         except ImportError:
             pass
 
         if isinstance(expr, pd.DataFrame):
-            return expr
+            return expr.astype(float)
 
         raise TypeError(
             f"gene_expression must be pd.DataFrame or AnnData, got {type(expr)}"
         )
 
-    def _build_gpr_mapping(self) -> None:
-        """Build mapping from reactions to gene expression evaluation functions."""
-        self._reaction_genes: dict[str, list[str]] = {}
-        self._reaction_gpr: dict[str, str] = {}
-        self._parsed_gprs: dict[str, ParsedGPR] = {}
+    def _validate_expression_scale(self) -> None:
+        """Reject negative input; warn on input that looks log-transformed."""
+        values = self.gene_expression.to_numpy()
+        finite = values[np.isfinite(values)]
+        if finite.size == 0:
+            return
+        if finite.min() < 0:
+            raise ValueError(
+                "Expression contains negative values (scaled / z-scored data?). "
+                "COMPASS needs non-negative, linear-scale normalized expression "
+                "(e.g. CP10k without log)."
+            )
+        is_fractional = not np.allclose(finite, np.round(finite))
+        if finite.max() <= 20 and is_fractional:
+            warnings.warn(
+                "Expression looks log-transformed (max <= 20, non-integer). "
+                "COMPASS applies log2(x + 1) itself and expects linear-scale "
+                "normalized values; use np.expm1 to undo a log1p transform.",
+                UserWarning,
+                stacklevel=3,
+            )
 
-        for rxn in self.model.reactions:
-            if rxn.genes:
-                self._reaction_genes[rxn.id] = [g.id for g in rxn.genes]
-                self._reaction_gpr[rxn.id] = rxn.gene_reaction_rule
-
-                # Pre-parse GPR for faster evaluation
-                if self.config.precompute_gpr:
-                    self._parsed_gprs[rxn.id] = ParsedGPR(rxn.gene_reaction_rule)
-
-        # Build gene name to index mapping for vectorized evaluation
-        self._gene_to_idx: dict[str, int] = {
-            gene.upper(): i for i, gene in enumerate(self._expression_upper.index)
-        }
-
-        # Pre-cache max fluxes holder
-        self._max_flux_cache: dict[str, float] = {}
+    # -- penalties ----------------------------------------------------------
 
     @property
     def reaction_penalties(self) -> pd.DataFrame:
-        """Get computed reaction penalties."""
+        """Reaction penalties (computed on first access)."""
         if self._reaction_penalties is None:
             self._reaction_penalties = self.compute_reaction_penalties()
         return self._reaction_penalties
 
     @property
     def reaction_scores(self) -> pd.DataFrame:
-        """Get computed reaction scores."""
+        """Reaction scores (computed on first access)."""
         if self._reaction_scores is None:
-            result = self.score()
-            self._reaction_scores = result.reaction_scores
+            self._reaction_scores = self.score().reaction_scores
         return self._reaction_scores
+
+    def compute_reaction_expression(self) -> pd.DataFrame:
+        """Evaluate GPR rules for every model reaction.
+
+        Returns
+        -------
+        pd.DataFrame
+            Reaction expression (reactions x cells), linear scale. NaN where
+            undefined: reactions without a GPR, or missing genes the AND/OR
+            functions do not ignore.
+        """
+        and_func = AND_FUNCTIONS[self.config.and_function]
+        or_func = OR_FUNCTIONS[self.config.or_function]
+        expr = np.nan_to_num(
+            self.gene_expression.to_numpy(), nan=np.nan, posinf=np.inf, neginf=0.0
+        )
+        n_cells = expr.shape[1]
+
+        rows = []
+        model_genes: set[str] = set()
+        for rxn in self.model.reactions:
+            parsed = self._parsed_gprs.get(rxn.id)
+            if parsed is None:
+                rows.append(np.full(n_cells, np.nan))
+                continue
+            model_genes.update(parsed.genes)
+            rows.append(parsed.evaluate(expr, self._gene_to_idx, and_func, or_func))
+
+        self._missing_genes = model_genes - self._gene_to_idx.keys()
+        self._report_gene_match(model_genes)
+
+        return pd.DataFrame(
+            np.vstack(rows) if rows else np.empty((0, n_cells)),
+            index=[rxn.id for rxn in self.model.reactions],
+            columns=self.cell_names,
+        )
+
+    def _report_gene_match(self, model_genes: set[str]) -> None:
+        if not model_genes:
+            logger.warning("No reactions with GPR rules found in model")
+            return
+        n_found = len(model_genes) - len(self._missing_genes)
+        rate = n_found / len(model_genes)
+        message = (
+            f"{n_found}/{len(model_genes)} model GPR genes ({rate:.1%}) found in "
+            f"the expression data (matched via '{self.gene_id_source}')."
+        )
+        if rate < LOW_MATCH_RATE:
+            warnings.warn(
+                f"{message} Missing genes count as unexpressed, so scores will "
+                f"be dominated by this mismatch. Check that gene identifiers "
+                f"(symbols / Ensembl / Entrez) and species match the model, or "
+                f"set CompassConfig.gene_id_source. "
+                f"Missing examples: {sorted(self._missing_genes)[:5]}",
+                UserWarning,
+                stacklevel=4,
+            )
+        else:
+            logger.info(message)
 
     def compute_reaction_penalties(self) -> pd.DataFrame:
         """Compute reaction penalties from gene expression.
 
-        Penalties are computed by evaluating Gene-Protein-Reaction (GPR)
-        rules using the expression values. Higher penalties indicate
-        reactions that are less likely to be active.
-
-        This method is optimized for large datasets using:
-        - Pre-parsed GPR rules for faster evaluation
-        - Vectorized numpy operations
-        - Batch processing for memory efficiency
+        ``penalty = (1 - λ) / (1 + E) + λ / (1 + E_neighbors)`` with
+        ``E = log2(reaction_expression + 1)`` and undefined expression set
+        to 0, i.e. reactions without expression evidence get penalty 1.
 
         Returns
         -------
         pd.DataFrame
-            Reaction penalties matrix (reactions x cells).
+            Penalties (reactions x cells), in [0, 1], for every model reaction.
         """
         logger.info("Computing reaction penalties from gene expression...")
+        reaction_expression = self.compute_reaction_expression()
 
-        # Get reactions with GPR rules
-        reactions_with_gpr = [
-            rxn for rxn in self.model.reactions if rxn.gene_reaction_rule
-        ]
+        log_expr = np.log2(reaction_expression.to_numpy() + 1.0)
+        log_expr = np.nan_to_num(log_expr, nan=0.0)  # +inf stays → penalty 0
 
-        if not reactions_with_gpr:
-            logger.warning("No reactions with GPR rules found in model")
-            return pd.DataFrame()
+        lam = self.config.lambda_penalty
+        penalties = 1.0 / (1.0 + log_expr)
+        if lam > 0:
+            neighborhood = self._neighborhood_average(log_expr)
+            penalties = (1 - lam) * penalties + lam / (1.0 + neighborhood)
 
-        n_reactions = len(reactions_with_gpr)
-        n_cells = len(self.cell_names)
-        logger.info(f"Processing {n_reactions} reactions across {n_cells} cells")
-
-        # Define aggregation functions
-        and_funcs = {"min": np.min, "mean": np.mean, "median": np.median}
-        or_funcs = {"max": np.max, "sum": np.sum, "mean": np.mean}
-        and_func = and_funcs[self.config.and_function]
-        or_func = or_funcs[self.config.or_function]
-
-        # Convert expression to numpy array for faster access
-        expr_array = self._expression_upper.values
-
-        # Compute expression for each reaction using optimized evaluation
-        if self.config.precompute_gpr and self._parsed_gprs:
-            # Use pre-parsed GPRs (faster for repeated evaluations)
-            reaction_expression = self._evaluate_gprs_vectorized(
-                reactions_with_gpr,
-                expr_array,
-                and_func,  # type: ignore[arg-type]
-                or_func,  # type: ignore[arg-type]
-            )
-        else:
-            # Fallback to standard evaluation
-            reaction_expression = {}
-            for rxn in reactions_with_gpr:
-                expr_values = self._evaluate_gpr(
-                    rxn.gene_reaction_rule, self._expression_upper
-                )
-                reaction_expression[rxn.id] = expr_values
-
-        # Create DataFrame efficiently
-        reaction_ids = [rxn.id for rxn in reactions_with_gpr]
-        reaction_expr_df = pd.DataFrame(reaction_expression, index=self.cell_names).T
-        reaction_expr_df.index = reaction_ids
-
-        # Convert expression to penalties using optimized numpy operations
-        penalties = self._expression_to_penalty_optimized(reaction_expr_df)
-
-        logger.info(
-            f"Computed penalties for {len(penalties)} reactions across "
-            f"{len(self.cell_names)} cells"
+        result = pd.DataFrame(
+            penalties, index=reaction_expression.index, columns=self.cell_names
         )
-
-        # Warn about missing genes
-        if self._missing_genes:
-            logger.warning(
-                f"{len(self._missing_genes)} genes from model GPR rules not found "
-                f"in expression data. These genes were treated as zero expression. "
-                f"Examples: {list(self._missing_genes)[:5]}"
-            )
-
-        # Apply penalty smoothing if lambda > 0
-        if self.config.lambda_penalty > 0:
-            penalties = self._smooth_penalties(penalties)
-
-        self._reaction_penalties = penalties
-        return penalties
-
-    def _evaluate_gprs_vectorized(
-        self,
-        reactions: list,
-        expr_array: np.ndarray,
-        and_func: Callable,
-        or_func: Callable,
-    ) -> dict[str, np.ndarray]:
-        """Evaluate all GPR rules using vectorized operations.
-
-        Parameters
-        ----------
-        reactions : list
-            List of reactions with GPR rules.
-        expr_array : np.ndarray
-            Expression matrix (genes x cells) as numpy array.
-        and_func : callable
-            Aggregation function for AND operations.
-        or_func : callable
-            Aggregation function for OR operations.
-
-        Returns
-        -------
-        dict
-            Mapping from reaction ID to expression values array.
-        """
-        result: dict[str, np.ndarray] = {}
-
-        if self.config.show_progress:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                TaskProgressColumn(),
-                transient=True,
-            ) as progress:
-                task = progress.add_task(
-                    "Evaluating GPR rules...", total=len(reactions)
-                )
-                for rxn in reactions:
-                    self._evaluate_single_gpr(
-                        rxn, expr_array, and_func, or_func, result
-                    )
-                    progress.update(task, advance=1)
-        else:
-            for rxn in reactions:
-                self._evaluate_single_gpr(rxn, expr_array, and_func, or_func, result)
-
+        self._reaction_penalties = result
         return result
 
-    def _evaluate_single_gpr(
-        self,
-        rxn,
-        expr_array: np.ndarray,
-        and_func: Callable,
-        or_func: Callable,
-        result: dict[str, np.ndarray],
-    ) -> None:
-        """Evaluate GPR for a single reaction and store in result dict."""
-        if rxn.id in self._parsed_gprs:
-            parsed = self._parsed_gprs[rxn.id]
-            values = parsed.evaluate(expr_array, self._gene_to_idx, and_func, or_func)
-            result[rxn.id] = values
+    def _neighborhood_average(self, log_expr: np.ndarray) -> np.ndarray:
+        """Average reaction expression over each cell's KNN (excluding itself).
 
-            # Track missing genes
-            for gene in parsed.genes:
-                if gene not in self._gene_to_idx:
-                    self._missing_genes.add(gene)
-        else:
-            # Fallback for non-precomputed
-            result[rxn.id] = self._evaluate_gpr(
-                rxn.gene_reaction_rule, self._expression_upper
-            )
-
-    def _expression_to_penalty_optimized(
-        self, expression: pd.DataFrame
-    ) -> pd.DataFrame:
-        """Convert expression to penalties using optimized numpy operations.
-
-        Parameters
-        ----------
-        expression : pd.DataFrame
-            Reaction expression values (reactions x cells).
-
-        Returns
-        -------
-        pd.DataFrame
-            Penalty scores (reactions x cells).
+        Neighbors are found in PCA space of ``log2(gene_expression + 1)``,
+        as in the reference implementation.
         """
-        # Work with numpy arrays for speed
-        expr_values = expression.values.astype(np.float64)
-
-        # Handle inf values by replacing with large finite value
-        expr_values = np.nan_to_num(expr_values, nan=0.0, posinf=1e10, neginf=0.0)
-
-        # Add epsilon and log transform
-        expr_safe = expr_values + PENALTY_EPSILON
-        log_expr = np.log1p(expr_safe)
-
-        # Normalize per reaction (row-wise)
-        max_vals = log_expr.max(axis=1, keepdims=True)
-        # Avoid division by zero
-        max_vals = np.where(max_vals == 0, 1.0, max_vals)
-
-        normalized = log_expr / max_vals
-
-        # Invert: high expression = low penalty
-        penalties = 1 - normalized
-
-        # Ensure valid range
-        penalties = np.clip(penalties, 0.0, 1.0)
-
-        return pd.DataFrame(
-            penalties, index=expression.index, columns=expression.columns
-        )
-
-    def _evaluate_gpr(self, gpr_rule: str, expression: pd.DataFrame) -> np.ndarray:
-        """Evaluate a GPR rule using expression data.
-
-        Parameters
-        ----------
-        gpr_rule : str
-            Gene-Protein-Reaction rule (e.g., "GENE1 and (GENE2 or GENE3)").
-        expression : pd.DataFrame
-            Expression matrix with uppercase gene names as index.
-
-        Returns
-        -------
-        np.ndarray
-            Expression values for each cell.
-        """
-        if not gpr_rule or gpr_rule.strip() == "":
-            return np.zeros(expression.shape[1])
-
-        # Define aggregation functions
-        and_funcs = {"min": np.min, "mean": np.mean, "median": np.median}
-        or_funcs = {"max": np.max, "sum": np.sum, "mean": np.mean}
-
-        and_func = and_funcs[self.config.and_function]
-        or_func = or_funcs[self.config.or_function]
-
-        # Parse and evaluate the GPR rule
-        return self._evaluate_gpr_recursive(
-            gpr_rule.upper(),
-            expression,
-            and_func,  # type: ignore[arg-type]
-            or_func,  # type: ignore[arg-type]
-        )
-
-    def _evaluate_gpr_recursive(
-        self,
-        gpr_rule: str,
-        expression: pd.DataFrame,
-        and_func: Callable,
-        or_func: Callable,
-    ) -> np.ndarray:
-        """Recursively evaluate GPR rule."""
-        gpr_rule = gpr_rule.strip()
-
-        # Remove outer parentheses
-        while gpr_rule.startswith("(") and gpr_rule.endswith(")"):
-            # Check if these are matching parentheses
-            depth = 0
-            matching = True
-            for i, char in enumerate(gpr_rule[:-1]):
-                if char == "(":
-                    depth += 1
-                elif char == ")":
-                    depth -= 1
-                if depth == 0 and i < len(gpr_rule) - 2:
-                    matching = False
-                    break
-            if matching:
-                gpr_rule = gpr_rule[1:-1].strip()
-            else:
-                break
-
-        # Find top-level OR operators
-        or_parts = self._split_at_operator(gpr_rule, " OR ")
-        if len(or_parts) > 1:
-            values = [
-                self._evaluate_gpr_recursive(part, expression, and_func, or_func)
-                for part in or_parts
-            ]
-            return np.asarray(or_func(np.array(values), axis=0))
-
-        # Find top-level AND operators
-        and_parts = self._split_at_operator(gpr_rule, " AND ")
-        if len(and_parts) > 1:
-            values = [
-                self._evaluate_gpr_recursive(part, expression, and_func, or_func)
-                for part in and_parts
-            ]
-            return np.asarray(and_func(np.array(values), axis=0))
-
-        # Base case: single gene
-        gene = gpr_rule.strip()
-        if gene in expression.index:
-            return np.asarray(expression.loc[gene].values.astype(float))
-        else:
-            # Gene not found - track and return zeros
-            self._missing_genes.add(gene)
-            return np.zeros(expression.shape[1])
-
-    def _split_at_operator(self, rule: str, operator: str) -> list[str]:
-        """Split GPR rule at operator, respecting parentheses."""
-        parts = []
-        current = ""
-        depth = 0
-
-        i = 0
-        while i < len(rule):
-            if rule[i] == "(":
-                depth += 1
-                current += rule[i]
-            elif rule[i] == ")":
-                depth -= 1
-                current += rule[i]
-            elif depth == 0 and rule[i:].upper().startswith(operator):
-                if current.strip():
-                    parts.append(current.strip())
-                current = ""
-                i += len(operator) - 1
-            else:
-                current += rule[i]
-            i += 1
-
-        if current.strip():
-            parts.append(current.strip())
-
-        return parts if len(parts) > 1 else [rule]
-
-    def _expression_to_penalty(self, expression: pd.DataFrame) -> pd.DataFrame:
-        """Convert expression values to penalty scores.
-
-        Higher expression leads to lower penalty (reaction more likely).
-
-        Parameters
-        ----------
-        expression : pd.DataFrame
-            Reaction expression values.
-
-        Returns
-        -------
-        pd.DataFrame
-            Penalty scores.
-        """
-        # Add small epsilon to avoid log(0)
-        expr_safe = expression + PENALTY_EPSILON
-
-        # Log transform
-        log_expr = np.log1p(expr_safe)
-
-        # Invert: high expression = low penalty
-        # Normalize to [0, 1] range per reaction, then invert
-        max_vals = log_expr.max(axis=1)
-        max_vals[max_vals == 0] = 1  # Avoid division by zero
-
-        normalized = log_expr.div(max_vals, axis=0)
-        penalties = 1 - normalized
-
-        return penalties
-
-    def _smooth_penalties(self, penalties: pd.DataFrame) -> pd.DataFrame:
-        """Apply KNN-based penalty smoothing.
-
-        Blends each cell's penalties with its neighbors' penalties.
-
-        Parameters
-        ----------
-        penalties : pd.DataFrame
-            Raw penalty scores.
-
-        Returns
-        -------
-        pd.DataFrame
-            Smoothed penalty scores.
-        """
+        from sklearn.decomposition import PCA
         from sklearn.neighbors import NearestNeighbors
 
+        n_cells = len(self.cell_names)
+        if n_cells < 2:
+            return log_expr
+
+        cells_by_genes = np.log2(
+            np.nan_to_num(self.gene_expression.to_numpy().T, posinf=0.0) + 1.0
+        )
+        n_components = min(PCA_COMPONENTS, *cells_by_genes.shape)
+        coords = PCA(n_components=n_components, random_state=0).fit_transform(
+            cells_by_genes
+        )
+
+        n_neighbors = min(self.config.n_neighbors, n_cells - 1)
         logger.info(
-            f"Smoothing penalties with {self.config.n_neighbors} neighbors, "
+            f"Smoothing penalties with {n_neighbors} neighbors, "
             f"lambda={self.config.lambda_penalty}"
         )
+        # kneighbors() without X excludes each point from its own neighbors
+        _, indices = NearestNeighbors(n_neighbors=n_neighbors).fit(coords).kneighbors()
+        return np.asarray(log_expr[:, indices].mean(axis=2))
 
-        # Use expression for neighbor computation
-        expr_matrix = self.gene_expression.T.values  # cells x genes
+    # -- optimization -------------------------------------------------------
 
-        # Fit KNN
-        n_neighbors = min(self.config.n_neighbors + 1, len(self.cell_names))
-        knn = NearestNeighbors(n_neighbors=n_neighbors, metric="cosine")
-        knn.fit(expr_matrix)
+    def _reaction_directions(self) -> list[Direction]:
+        """Directions of the internal (non-boundary) reactions to score.
 
-        # Get neighbors
-        distances, indices = knn.kneighbors(expr_matrix)
+        All of them by default; restricted by ``select_subsystems`` /
+        ``select_reactions`` when set.
+        """
+        selected = self._selected_reactions()
+        return [
+            d
+            for rxn in self.model.reactions
+            if not rxn.boundary and (selected is None or rxn.id in selected)
+            for d in reaction_directions(rxn)
+        ]
 
-        # Compute smoothed penalties
-        penalties_array = penalties.values.T  # cells x reactions
-        smoothed = np.zeros_like(penalties_array)
+    def _selected_reactions(self) -> set[str] | None:
+        """Reaction IDs chosen by the config, or None to score everything."""
+        subsystems = self.config.select_subsystems
+        reactions = self.config.select_reactions
+        if not subsystems and not reactions:
+            return None
+        selected: set[str] = set()
+        if subsystems:
+            wanted = {s.strip().lower() for s in subsystems}
+            selected |= {
+                rxn.id
+                for rxn in self.model.reactions
+                if (rxn.subsystem or "").strip().lower() in wanted
+            }
+            found = {
+                (rxn.subsystem or "").strip().lower() for rxn in self.model.reactions
+            }
+            unknown = sorted(wanted - found)
+            if unknown:
+                warnings.warn(
+                    f"Subsystems not in the model: {unknown}", UserWarning, stacklevel=3
+                )
+        if reactions:
+            missing = sorted(set(reactions) - {r.id for r in self.model.reactions})
+            if missing:
+                warnings.warn(
+                    f"Reactions not in the model: {missing[:10]}",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            selected |= set(reactions) - set(missing)
+        if not selected:
+            raise ValueError("select_subsystems / select_reactions match no reaction")
+        logger.info(f"Scoring {len(selected)} selected reactions")
+        return selected
 
-        for i in range(len(self.cell_names)):
-            neighbor_indices = indices[i, 1:]  # Exclude self
-            neighbor_penalties = penalties_array[neighbor_indices].mean(axis=0)
+    def _exchange_directions(
+        self,
+    ) -> tuple[list[str], dict[str, Direction], dict[str, Direction]]:
+        """Exchanged metabolites and their allowed uptake / secretion directions.
 
-            # Blend with lambda
-            smoothed[i] = (1 - self.config.lambda_penalty) * penalties_array[
-                i
-            ] + self.config.lambda_penalty * neighbor_penalties
+        Returns
+        -------
+        tuple
+            (metabolite IDs, metabolite → uptake direction,
+            metabolite → secretion direction). A metabolite is missing from a
+            mapping when the exchange bounds forbid that direction.
+        """
+        metabolites: list[str] = []
+        uptake: dict[str, Direction] = {}
+        secretion: dict[str, Direction] = {}
+        for rxn in self.model.exchanges:
+            if len(rxn.metabolites) != 1:
+                continue
+            met, coefficient = next(iter(rxn.metabolites.items()))
+            if met.id in metabolites:
+                logger.warning(
+                    f"Metabolite {met.id} has several exchange reactions; "
+                    f"scoring only the first one."
+                )
+                continue
+            metabolites.append(met.id)
+            # Forward flux of "met ->" exports the metabolite; of "-> met" imports
+            secretion_sign = 1 if coefficient < 0 else -1
+            for d in reaction_directions(rxn):
+                target = secretion if d.sign == secretion_sign else uptake
+                target[met.id] = d
+        return metabolites, uptake, secretion
 
-        smoothed_df = pd.DataFrame(
-            smoothed.T, index=penalties.index, columns=penalties.columns
+    def _precompute_max_fluxes(
+        self, model: cobra.Model, directions: list[Direction]
+    ) -> None:
+        """Maximum flux of every direction (cell-independent, computed once)."""
+        todo = [d for d in directions if d.score_id not in self._max_flux_cache]
+        if not todo:
+            return
+
+        def compute(d: Direction) -> None:
+            self._max_flux_cache[d.score_id] = _max_direction_flux(model, d)
+
+        if self.config.show_progress:
+            with _progress() as progress:
+                task = progress.add_task("Computing max fluxes...", total=len(todo))
+                for d in todo:
+                    compute(d)
+                    progress.update(task, advance=1)
+        else:
+            for d in todo:
+                compute(d)
+
+        n_blocked = sum(self._max_flux_cache[d.score_id] == 0.0 for d in todo)
+        logger.info(f"Max fluxes: {len(todo)} directions, {n_blocked} blocked")
+
+    def _run_lp(
+        self, penalties: pd.DataFrame, directions: list[Direction]
+    ) -> pd.DataFrame:
+        """Score ``directions`` for every cell; returns directions x cells."""
+        missing = set(self.cell_names) - set(penalties.columns)
+        if missing:
+            raise ValueError(f"Penalties are missing {len(missing)} cells")
+
+        self._precompute_max_fluxes(self.model, directions)
+        max_fluxes = {d.score_id: self._max_flux_cache[d.score_id] for d in directions}
+
+        if self.config.n_processes > 1 and len(self.cell_names) > 1:
+            scores = self._run_lp_parallel(penalties, directions, max_fluxes)
+        else:
+            scores = self._run_lp_sequential(penalties, directions, max_fluxes)
+
+        # Restore input cell order: parallel batches complete in arbitrary order
+        index = [d.score_id for d in directions]
+        return pd.DataFrame(scores, index=index).reindex(columns=self.cell_names)
+
+    def _run_lp_sequential(
+        self,
+        penalties: pd.DataFrame,
+        directions: list[Direction],
+        max_fluxes: dict[str, float],
+    ) -> dict[str, dict[str, float]]:
+        model = self.model.copy()
+        scores: dict[str, dict[str, float]] = {}
+
+        def run(cell: str) -> None:
+            scores[cell] = _score_cell(
+                model,
+                penalties[cell].to_dict(),
+                directions,
+                max_fluxes,
+                self.config.beta,
+            )
+
+        if self.config.show_progress:
+            with _progress() as progress:
+                task = progress.add_task(
+                    "Optimizing cells...", total=len(self.cell_names)
+                )
+                for cell in self.cell_names:
+                    run(cell)
+                    progress.update(task, advance=1)
+        else:
+            batch = self.config.batch_size or len(self.cell_names)
+            for start in range(0, len(self.cell_names), batch):
+                end = min(start + batch, len(self.cell_names))
+                logger.info(
+                    f"Processing cells {start + 1}-{end}/{len(self.cell_names)}"
+                )
+                for cell in self.cell_names[start:end]:
+                    run(cell)
+        return scores
+
+    def _run_lp_parallel(
+        self,
+        penalties: pd.DataFrame,
+        directions: list[Direction],
+        max_fluxes: dict[str, float],
+    ) -> dict[str, dict[str, float]]:
+        import cobra
+
+        model_json = cobra.io.to_json(self.model)
+        n_cells = len(self.cell_names)
+        batch_size = max(1, n_cells // (self.config.n_processes * 4))
+        batches = [
+            self.cell_names[i : i + batch_size] for i in range(0, n_cells, batch_size)
+        ]
+        logger.info(
+            f"Processing {n_cells} cells in {len(batches)} batches "
+            f"using {self.config.n_processes} processes"
         )
 
-        return smoothed_df
+        scores: dict[str, dict[str, float]] = {}
+        nan_scores = {d.score_id: np.nan for d in directions}
+        with ProcessPoolExecutor(max_workers=self.config.n_processes) as executor:
+            futures = {
+                executor.submit(
+                    _score_batch_worker,
+                    model_json,
+                    self.solver,
+                    {cell: penalties[cell].to_dict() for cell in batch},
+                    directions,
+                    max_fluxes,
+                    self.config.beta,
+                ): batch
+                for batch in batches
+            }
+
+            progress = _progress() if self.config.show_progress else None
+            task = (
+                progress.add_task("Optimizing cells (parallel)...", total=n_cells)
+                if progress
+                else None
+            )
+            if progress:
+                progress.start()
+            try:
+                for future in as_completed(futures):
+                    batch = futures[future]
+                    try:
+                        scores.update(future.result())
+                    except Exception as exc:
+                        logger.error(f"Batch of {len(batch)} cells failed: {exc}")
+                        scores.update({cell: dict(nan_scores) for cell in batch})
+                    if progress and task is not None:
+                        progress.update(task, advance=len(batch))
+            finally:
+                if progress:
+                    progress.stop()
+        return scores
 
     def optimize_reactions(self, penalties: pd.DataFrame | None = None) -> pd.DataFrame:
-        """Run COMPASS optimization for each reaction.
-
-        For each reaction and each cell:
-        1. Maximize the reaction's flux
-        2. Constrain the reaction to BETA * max_flux
-        3. Minimize total weighted penalty across all reactions
-        4. Record the minimum penalty as the reaction's score
-
-        Optimizations:
-        - Pre-computes max fluxes once (cell-independent)
-        - Processes cells in batches for memory efficiency
-        - Uses parallel processing when configured
+        """Run the COMPASS optimization for every reaction direction.
 
         Parameters
         ----------
         penalties : pd.DataFrame, optional
-            Reaction penalties. If None, computes from expression.
+            Reaction penalties. If None, computes them from expression.
 
         Returns
         -------
         pd.DataFrame
-            Reaction consistency scores (reactions x cells).
-            Higher scores indicate reactions that are LESS consistent
-            with the cell's expression (following original COMPASS convention).
+            Scores (directions x cells): ``<id>`` forward, ``<id>_neg`` reverse.
+            Higher = less consistent with expression; NaN = blocked/failed.
         """
         if penalties is None:
             penalties = self.reaction_penalties
-
         logger.info("Running COMPASS optimization...")
-
-        # Prepare model
-        model = self.model.copy()
-
-        # Get non-exchange reactions for optimization
-        internal_reactions = [
-            rxn.id
-            for rxn in model.reactions
-            if rxn.id in penalties.index and not rxn.boundary
-        ]
-
-        logger.info(f"Optimizing {len(internal_reactions)} reactions")
-
-        # Pre-compute max fluxes (cell-independent optimization)
-        if self.config.cache_max_fluxes and not self._max_flux_cache:
-            logger.info("Pre-computing max fluxes for all reactions...")
-            self._precompute_max_fluxes(model, internal_reactions)
-            logger.info(f"Cached max fluxes for {len(self._max_flux_cache)} reactions")
-
-        # Run optimization for each cell
-        scores = {}
-        n_cells = len(self.cell_names)
-        batch_size = self.config.batch_size if self.config.batch_size > 0 else n_cells
-
-        if self.config.n_processes > 1:
-            # Parallel processing with batching
-            scores = self._optimize_parallel(model, penalties, internal_reactions)
-        else:
-            # Sequential processing with batching
-            if self.config.show_progress:
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    BarColumn(),
-                    TaskProgressColumn(),
-                    transient=True,
-                ) as progress:
-                    task = progress.add_task("Optimizing cells...", total=n_cells)
-                    for batch_start in range(0, n_cells, batch_size):
-                        batch_end = min(batch_start + batch_size, n_cells)
-                        batch_cells = self.cell_names[batch_start:batch_end]
-
-                        for cell_name in batch_cells:
-                            cell_penalties = penalties[cell_name]
-                            cell_scores = self._optimize_single_cell_fast(
-                                model, cell_penalties, internal_reactions
-                            )
-                            scores[cell_name] = cell_scores
-                            progress.update(task, advance=1)
-            else:
-                for batch_start in range(0, n_cells, batch_size):
-                    batch_end = min(batch_start + batch_size, n_cells)
-                    batch_cells = self.cell_names[batch_start:batch_end]
-
-                    logger.info(
-                        f"Processing cells {batch_start + 1}-{batch_end}/{n_cells}"
-                    )
-
-                    for cell_name in batch_cells:
-                        cell_penalties = penalties[cell_name]
-                        cell_scores = self._optimize_single_cell_fast(
-                            model, cell_penalties, internal_reactions
-                        )
-                        scores[cell_name] = cell_scores
-
-        scores_df = pd.DataFrame(scores)
+        scores = self._run_lp(penalties, self._reaction_directions())
         logger.info("COMPASS optimization complete")
-
-        return scores_df
-
-    def _precompute_max_fluxes(
-        self, model: cobra.Model, reaction_ids: list[str]
-    ) -> None:
-        """Pre-compute maximum flux for all reactions.
-
-        Max flux is cell-independent, so we only need to compute it once.
-        This is a major optimization for large datasets.
-
-        Parameters
-        ----------
-        model : cobra.Model
-            Metabolic model.
-        reaction_ids : list[str]
-            Reaction IDs to compute max flux for.
-        """
-        model = model.copy()
-
-        def compute_max_flux(rxn_id: str) -> None:
-            try:
-                rxn = model.reactions.get_by_id(rxn_id)
-                model.objective = rxn
-                model.objective_direction = "max"
-
-                with model:
-                    solution = model.optimize()
-                    if solution.status == "optimal":
-                        self._max_flux_cache[rxn_id] = abs(solution.objective_value)
-                    else:
-                        self._max_flux_cache[rxn_id] = 0.0
-            except Exception:
-                self._max_flux_cache[rxn_id] = 0.0
-
-        if self.config.show_progress:
-            with Progress(
-                SpinnerColumn(),
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                TaskProgressColumn(),
-                transient=True,
-            ) as progress:
-                task = progress.add_task(
-                    "Computing max fluxes...", total=len(reaction_ids)
-                )
-                for rxn_id in reaction_ids:
-                    compute_max_flux(rxn_id)
-                    progress.update(task, advance=1)
-        else:
-            for rxn_id in reaction_ids:
-                compute_max_flux(rxn_id)
-
-    def _optimize_single_cell_fast(
-        self,
-        model: cobra.Model,
-        penalties: pd.Series,
-        reaction_ids: list[str],
-    ) -> dict[str, float]:
-        """Optimized single cell optimization using cached max fluxes.
-
-        Parameters
-        ----------
-        model : cobra.Model
-            Metabolic model.
-        penalties : pd.Series
-            Penalty values for this cell.
-        reaction_ids : list[str]
-            Reactions to optimize.
-
-        Returns
-        -------
-        dict[str, float]
-            Reaction ID to score mapping.
-        """
-        scores = {}
-        # Note: no model.copy() here - the caller provides a shared copy
-        # and each reaction optimization uses `with model:` to save/restore state.
-
-        # Pre-build objective dictionary (common across reactions)
-        penalty_dict = penalties.to_dict()
-        base_objective = {}
-        for r in model.reactions:
-            if r.id in penalty_dict:
-                penalty = penalty_dict[r.id]
-                base_objective[r.forward_variable] = penalty
-                base_objective[r.reverse_variable] = penalty
-
-        if not base_objective:
-            # No matching penalties, return default
-            return {rxn_id: penalties.get(rxn_id, 1.0) for rxn_id in reaction_ids}
-
-        for rxn_id in reaction_ids:
-            try:
-                # Get cached max flux
-                max_flux = self._max_flux_cache.get(rxn_id, 0.0)
-
-                if max_flux < 1e-9:
-                    scores[rxn_id] = penalties.get(rxn_id, 1.0)
-                    continue
-
-                rxn = model.reactions.get_by_id(rxn_id)
-
-                # Constrain and minimize penalty
-                with model:
-                    constraint_value = self.config.beta * max_flux
-                    if rxn.upper_bound > 0:
-                        rxn.lower_bound = max(rxn.lower_bound, constraint_value)
-                    else:
-                        rxn.upper_bound = min(rxn.upper_bound, -constraint_value)
-
-                    model.objective = base_objective
-                    model.objective_direction = "min"
-
-                    solution = model.optimize()
-
-                    if solution.status == "optimal":
-                        scores[rxn_id] = solution.objective_value
-                    else:
-                        scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
-            except Exception as e:
-                logger.debug(f"Error optimizing {rxn_id}: {e}")
-                scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
         return scores
-
-    def _optimize_single_cell(
-        self,
-        model: cobra.Model,
-        penalties: pd.Series,
-        reaction_ids: list[str],
-    ) -> dict[str, float]:
-        """Optimize reactions for a single cell.
-
-        Parameters
-        ----------
-        model : cobra.Model
-            Metabolic model.
-        penalties : pd.Series
-            Penalty values for this cell.
-        reaction_ids : list[str]
-            Reactions to optimize.
-
-        Returns
-        -------
-        dict[str, float]
-            Reaction ID to score mapping.
-        """
-
-        scores = {}
-        model = model.copy()
-
-        # Cache for max fluxes
-        max_flux_cache = {}
-
-        for rxn_id in reaction_ids:
-            try:
-                rxn = model.reactions.get_by_id(rxn_id)
-
-                # Step 1: Maximize this reaction's flux
-                if rxn_id not in max_flux_cache:
-                    model.objective = rxn
-                    model.objective_direction = "max"
-
-                    with model:
-                        solution = model.optimize()
-                        if solution.status == "optimal":
-                            max_flux = abs(solution.objective_value)
-                        else:
-                            max_flux = 0
-                    max_flux_cache[rxn_id] = max_flux
-                else:
-                    max_flux = max_flux_cache[rxn_id]
-
-                if max_flux < 1e-9:
-                    # Reaction cannot carry flux
-                    scores[rxn_id] = penalties.get(rxn_id, 1.0)
-                    continue
-
-                # Step 2: Constrain reaction to BETA * max_flux and minimize penalty
-                with model:
-                    # Set constraint
-                    constraint_value = self.config.beta * max_flux
-                    if rxn.upper_bound > 0:
-                        rxn.lower_bound = max(rxn.lower_bound, constraint_value)
-                    else:
-                        rxn.upper_bound = min(rxn.upper_bound, -constraint_value)
-
-                    # Create penalty objective
-                    # Minimize sum of penalty * |flux| for all reactions
-                    objective_dict = {}
-                    for r in model.reactions:
-                        if r.id in penalties.index:
-                            penalty = penalties[r.id]
-                            objective_dict[r.forward_variable] = penalty
-                            objective_dict[r.reverse_variable] = penalty
-
-                    # Skip if no penalties match model reactions
-                    if not objective_dict:
-                        scores[rxn_id] = penalties.get(rxn_id, 1.0)
-                        continue
-
-                    model.objective = objective_dict
-                    model.objective_direction = "min"
-
-                    solution = model.optimize()
-
-                    if solution.status == "optimal":
-                        scores[rxn_id] = solution.objective_value
-                    else:
-                        scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
-            except Exception as e:
-                logger.debug(f"Error optimizing {rxn_id}: {e}")
-                scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
-        return scores
-
-    def _optimize_parallel(
-        self,
-        model: cobra.Model,
-        penalties: pd.DataFrame,
-        reaction_ids: list[str],
-    ) -> dict[str, dict[str, float]]:
-        """Run optimization in parallel across cells.
-
-        Uses batching and cached max fluxes for efficiency.
-        """
-        import cobra as cobra_module
-
-        # Serialize model for passing to workers
-        model_str = cobra_module.io.to_json(model)
-
-        # Pass cached max fluxes to workers
-        max_flux_cache = dict(self._max_flux_cache)
-
-        scores = {}
-        n_cells = len(self.cell_names)
-        batch_size = max(1, n_cells // (self.config.n_processes * 4))
-
-        # Create batches of cells
-        cell_batches = []
-        for i in range(0, n_cells, batch_size):
-            batch_cells = self.cell_names[i : i + batch_size]
-            batch_penalties = {cell: penalties[cell].to_dict() for cell in batch_cells}
-            cell_batches.append((batch_cells, batch_penalties))
-
-        logger.info(
-            f"Processing {n_cells} cells in {len(cell_batches)} batches "
-            f"using {self.config.n_processes} processes"
-        )
-
-        with ProcessPoolExecutor(max_workers=self.config.n_processes) as executor:
-            futures = {}
-            for batch_cells, batch_penalties in cell_batches:
-                future = executor.submit(
-                    _optimize_batch_worker,
-                    model_str,
-                    batch_penalties,
-                    reaction_ids,
-                    self.config.beta,
-                    max_flux_cache,
-                )
-                futures[future] = batch_cells
-
-            if self.config.show_progress:
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    BarColumn(),
-                    TaskProgressColumn(),
-                    transient=True,
-                ) as progress:
-                    task = progress.add_task(
-                        "Optimizing cells (parallel)...", total=n_cells
-                    )
-                    for future in as_completed(futures):
-                        batch_cells = futures[future]
-                        try:
-                            batch_scores = future.result()
-                            scores.update(batch_scores)
-                            progress.update(task, advance=len(batch_cells))
-                        except Exception as e:
-                            logger.error(f"Error processing batch: {e}")
-                            for cell in batch_cells:
-                                scores[cell] = {rxn: 1.0 for rxn in reaction_ids}
-                            progress.update(task, advance=len(batch_cells))
-            else:
-                completed = 0
-                for future in as_completed(futures):
-                    batch_cells = futures[future]
-                    completed += len(batch_cells)
-                    try:
-                        batch_scores = future.result()
-                        scores.update(batch_scores)
-                        logger.info(f"Completed {completed}/{n_cells} cells")
-                    except Exception as e:
-                        logger.error(f"Error processing batch: {e}")
-                        for cell in batch_cells:
-                            scores[cell] = {rxn: 1.0 for rxn in reaction_ids}
-
-        return scores
-
-    def score(self, compute_exchange: bool = False) -> CompassResult:
-        """Compute full COMPASS scores.
-
-        This is the main entry point for running the complete COMPASS
-        algorithm, including penalty computation and optimization.
-
-        Parameters
-        ----------
-        compute_exchange : bool, default=False
-            If True, also compute uptake and secretion scores for
-            exchange reactions.
-
-        Returns
-        -------
-        CompassResult
-            Complete results including penalties, scores, and optionally
-            exchange scores.
-        """
-        logger.info("Starting COMPASS analysis...")
-
-        # Compute penalties
-        penalties = self.compute_reaction_penalties()
-
-        # Run optimization
-        scores = self.optimize_reactions(penalties)
-
-        # Compute exchange scores if requested
-        uptake = None
-        secretion = None
-        if compute_exchange:
-            uptake, secretion = self._compute_exchange_scores(penalties)
-
-        result = CompassResult(
-            reaction_penalties=penalties,
-            reaction_scores=scores,
-            uptake_scores=uptake,
-            secretion_scores=secretion,
-            config=self.config,
-        )
-
-        logger.info("COMPASS analysis complete")
-        return result
 
     def _compute_exchange_scores(
         self, penalties: pd.DataFrame
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Compute cell-specific uptake and secretion scores for exchange reactions.
+        """COMPASS uptake / secretion scores per exchanged metabolite.
 
-        For each cell, this method constrains internal reactions using cell-specific
-        penalties (via the COMPASS objective), then maximizes/minimizes exchange
-        reaction fluxes. This ensures exchange scores reflect each cell's
-        metabolic state rather than just model topology.
+        Same LP as for reactions, applied to the import and export direction
+        of each exchange reaction. NaN where that direction is not allowed
+        or is blocked.
+        """
+        logger.info("Computing exchange (uptake / secretion) scores...")
+        metabolites, uptake, secretion = self._exchange_directions()
+        directions = list(uptake.values()) + list(secretion.values())
+        scores = self._run_lp(penalties, directions)
+
+        def by_metabolite(mapping: dict[str, Direction]) -> pd.DataFrame:
+            frame = scores.loc[[d.score_id for d in mapping.values()]]
+            frame.index = pd.Index(list(mapping.keys()))
+            return frame.reindex(metabolites)  # forbidden directions → NaN
+
+        return by_metabolite(uptake), by_metabolite(secretion)
+
+    def score(self, compute_exchange: bool = False) -> CompassResult:
+        """Compute penalties, reaction scores and optionally exchange scores.
 
         Parameters
         ----------
-        penalties : pd.DataFrame
-            Reaction penalties (reactions x cells).
+        compute_exchange : bool, default=False
+            If True, also compute uptake and secretion scores.
 
         Returns
         -------
-        tuple[pd.DataFrame, pd.DataFrame]
-            Uptake scores and secretion scores (metabolites x cells).
+        CompassResult
         """
-        logger.info("Computing cell-specific exchange reaction scores...")
+        logger.info("Starting COMPASS analysis...")
+        penalties = self.compute_reaction_penalties()
+        scores = self.optimize_reactions(penalties)
+        self._reaction_scores = scores
 
-        model = self.model.copy()
+        uptake = secretion = None
+        if compute_exchange:
+            uptake, secretion = self._compute_exchange_scores(penalties)
 
-        # Get exchange reactions
-        exchange_rxns = [rxn for rxn in model.reactions if rxn.boundary]
-
-        # Pre-compute max exchange fluxes (cell-independent baseline)
-        max_exchange = {}
-        for rxn in exchange_rxns:
-            if rxn.metabolites:
-                metabolite_id = list(rxn.metabolites.keys())[0].id
-            else:
-                metabolite_id = rxn.id
-            max_exchange[rxn.id] = metabolite_id
-
-        uptake_scores = {}
-        secretion_scores = {}
-
-        for cell_name in self.cell_names:
-            uptake_cell = {}
-            secretion_cell = {}
-            cell_penalties = (
-                penalties[cell_name] if cell_name in penalties.columns else None
-            )
-
-            for rxn in exchange_rxns:
-                metabolite_id = max_exchange[rxn.id]
-
-                with model:
-                    # Apply cell-specific penalty constraints to internal reactions
-                    # by setting bounds proportional to penalty (high penalty = tighter)
-                    if cell_penalties is not None:
-                        for internal_rxn in model.reactions:
-                            if (
-                                not internal_rxn.boundary
-                                and internal_rxn.id in cell_penalties.index
-                            ):
-                                penalty = cell_penalties[internal_rxn.id]
-                                # Scale bounds: high penalty reduces flux capacity
-                                scale = max(0.01, 1.0 - penalty)
-                                if internal_rxn.upper_bound > 0:
-                                    internal_rxn.upper_bound *= scale
-                                if internal_rxn.lower_bound < 0:
-                                    internal_rxn.lower_bound *= scale
-
-                    # Secretion: maximize forward flux
-                    model.objective = rxn
-                    model.objective_direction = "max"
-                    sol = model.optimize()
-
-                    if sol.status == "optimal" and sol.objective_value > 1e-9:
-                        secretion_cell[metabolite_id] = sol.objective_value
-                    else:
-                        secretion_cell[metabolite_id] = 0.0
-
-                with model:
-                    # Apply same cell-specific constraints for uptake
-                    if cell_penalties is not None:
-                        for internal_rxn in model.reactions:
-                            if (
-                                not internal_rxn.boundary
-                                and internal_rxn.id in cell_penalties.index
-                            ):
-                                penalty = cell_penalties[internal_rxn.id]
-                                scale = max(0.01, 1.0 - penalty)
-                                if internal_rxn.upper_bound > 0:
-                                    internal_rxn.upper_bound *= scale
-                                if internal_rxn.lower_bound < 0:
-                                    internal_rxn.lower_bound *= scale
-
-                    # Uptake: minimize (maximize negative)
-                    model.objective = rxn
-                    model.objective_direction = "min"
-                    sol = model.optimize()
-
-                    if sol.status == "optimal" and sol.objective_value < -1e-9:
-                        uptake_cell[metabolite_id] = abs(sol.objective_value)
-                    else:
-                        uptake_cell[metabolite_id] = 0.0
-
-            uptake_scores[cell_name] = uptake_cell
-            secretion_scores[cell_name] = secretion_cell
-
-        uptake_df = pd.DataFrame(uptake_scores)
-        secretion_df = pd.DataFrame(secretion_scores)
-
-        return uptake_df, secretion_df
-
-
-def _optimize_cell_worker(
-    model_json: str,
-    penalties_dict: dict[str, float],
-    reaction_ids: list[str],
-    beta: float,
-    max_flux_cache: dict[str, float] | None = None,
-) -> dict[str, float]:
-    """Worker function for parallel cell optimization.
-
-    This function is called in a separate process.
-    """
-    import cobra
-
-    model = cobra.io.from_json(model_json)
-    penalties = pd.Series(penalties_dict)
-
-    # Pre-build objective dictionary
-    base_objective = {}
-    for r in model.reactions:
-        if r.id in penalties.index:
-            penalty = penalties[r.id]
-            base_objective[r.forward_variable] = penalty
-            base_objective[r.reverse_variable] = penalty
-
-    if not base_objective:
-        return {rxn_id: penalties.get(rxn_id, 1.0) for rxn_id in reaction_ids}
-
-    scores = {}
-
-    for rxn_id in reaction_ids:
-        try:
-            # Use cached max flux if available
-            if max_flux_cache and rxn_id in max_flux_cache:
-                max_flux = max_flux_cache[rxn_id]
-            else:
-                rxn = model.reactions.get_by_id(rxn_id)
-                model.objective = rxn
-                model.objective_direction = "max"
-
-                with model:
-                    solution = model.optimize()
-                    if solution.status == "optimal":
-                        max_flux = abs(solution.objective_value)
-                    else:
-                        max_flux = 0
-
-            if max_flux < 1e-9:
-                scores[rxn_id] = penalties.get(rxn_id, 1.0)
-                continue
-
-            rxn = model.reactions.get_by_id(rxn_id)
-
-            # Constrain and minimize penalty
-            with model:
-                constraint_value = beta * max_flux
-                if rxn.upper_bound > 0:
-                    rxn.lower_bound = max(rxn.lower_bound, constraint_value)
-                else:
-                    rxn.upper_bound = min(rxn.upper_bound, -constraint_value)
-
-                model.objective = base_objective
-                model.objective_direction = "min"
-
-                solution = model.optimize()
-
-                if solution.status == "optimal":
-                    scores[rxn_id] = solution.objective_value
-                else:
-                    scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
-        except Exception:
-            scores[rxn_id] = penalties.get(rxn_id, 1.0)
-
-    return scores
-
-
-def _optimize_batch_worker(
-    model_json: str,
-    batch_penalties: dict[str, dict[str, float]],
-    reaction_ids: list[str],
-    beta: float,
-    max_flux_cache: dict[str, float],
-) -> dict[str, dict[str, float]]:
-    """Worker function for batch cell optimization.
-
-    Processes multiple cells in a single worker for better efficiency.
-
-    Parameters
-    ----------
-    model_json : str
-        JSON-serialized model.
-    batch_penalties : dict
-        Mapping from cell name to penalties dict.
-    reaction_ids : list
-        Reactions to optimize.
-    beta : float
-        COMPASS beta parameter.
-    max_flux_cache : dict
-        Pre-computed max fluxes.
-
-    Returns
-    -------
-    dict
-        Mapping from cell name to scores dict.
-    """
-    results = {}
-    for cell_name, penalties_dict in batch_penalties.items():
-        results[cell_name] = _optimize_cell_worker(
-            model_json, penalties_dict, reaction_ids, beta, max_flux_cache
+        logger.info("COMPASS analysis complete")
+        return CompassResult(
+            reaction_penalties=penalties,
+            reaction_scores=scores,
+            uptake_scores=uptake,
+            secretion_scores=secretion,
+            config=replace(self.config, solver=self.solver),  # record the solver used
         )
-
-    return results
 
 
 def run_compass(
@@ -1485,16 +1174,13 @@ def run_compass(
 ) -> CompassResult:
     """Run COMPASS analysis on gene expression data.
 
-    This is a convenience function that creates a CompassScorer
-    and runs the full analysis.
-
     Parameters
     ----------
     model : cobra.Model
         Genome-scale metabolic model.
     expression : pd.DataFrame or AnnData
-        Gene expression data. DataFrame should be genes x cells.
-        AnnData should be cells x genes.
+        Linear-scale normalized expression. DataFrame: genes x cells;
+        AnnData: cells x genes.
     config : CompassConfig, optional
         Algorithm configuration.
     compute_exchange : bool, default=False
@@ -1507,10 +1193,10 @@ def run_compass(
 
     Examples
     --------
-    >>> from cellmetpro.core.compass import run_compass, CompassConfig
+    >>> from cellmetpro.core.compass import run_compass
     >>> from cellmetpro.models import load_gem
     >>> model = load_gem("human")
-    >>> result = run_compass(model, expression_data)
+    >>> result = run_compass(model, expression_cp10k)
     >>> print(result.reaction_scores.head())
     """
     scorer = CompassScorer(model, expression, config)

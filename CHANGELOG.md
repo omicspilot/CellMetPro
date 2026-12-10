@@ -6,6 +6,94 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+Scientific-correctness release. **COMPASS scores change completely**: results
+produced by earlier versions should be regenerated.
+
+### Fixed
+
+- **The COMPASS optimization never ran.** The penalty objective was built with
+  a construct cobra rejects; the error was swallowed and every reaction
+  "score" was its raw penalty. Scores are now true LP optima, verified against
+  hand-computed optima in `tests/test_compass_algorithm.py`.
+- **Penalties follow the reference COMPASS formula** `1 / (1 + log2(1 + E))`
+  on linear-scale expression; they are absolute (no per-dataset rescaling).
+- **Reactions without GPR, and AND-rules with a missing gene, get penalty 1**
+  and are part of the objective (they used to be free flux routes). They are
+  also scored.
+- **Both directions of reversible reactions are scored** (`<id>`, `<id>_neg`);
+  max flux is computed per direction (fixes reverse-only reactions).
+- **Blocked directions and failed solves are NaN** instead of a raw penalty
+  (or 1.0 for a failed parallel batch).
+- `exchange_limit` and `solver` config options are applied.
+- Uptake / secretion scores use the same COMPASS LP as reactions.
+- **Parallel scoring kept batch-completion order**: with microclustering,
+  cells could receive another microcluster's scores. Scores are reindexed to
+  the input order and `unpool_results` maps clusters by name.
+- With `--microcluster --compute-exchange`, uptake/secretion scores were not
+  unpooled (all-NaN in h5ad).
+- **One NaN p-value made every BH-adjusted p-value NaN**; correction is now
+  NaN-aware everywhere. Trajectory `padj` is a proper (monotone) BH.
+- GO enrichment counted only terms with a hit towards the FDR correction.
+- `all_pairwise_comparisons` corrects across all tests, not per pair.
+- Clustering `louvain` ran Leiden and ignored `resolution`; now Louvain.
+- `combat_correct` is real ComBat (`scanpy.pp.combat`) and protects
+  `covariates`; NaN no longer zero-filled in batch correction.
+- `dpt` pseudotime uses `scanpy.tl.dpt` (Haghverdi et al. 2016).
+- Perturbation: partial knockdowns respect GPR logic (isozymes); failed solves
+  return NaN instead of all-zero fluxes.
+- Max-flux cache key includes bounds and stoichiometry.
+- OR rules count each measured gene once (Recon3D lists several transcripts
+  of one gene, which were summed 2-3x).
+- Enrichment (subsystem / GO) counts the two directions of a reaction once.
+- GAF loading skips `NOT`-qualified (negative) annotations.
+- `recon3d` model URL (VMH served an HTML page) now points to BiGG; model
+  downloads that return HTML are rejected instead of cached.
+
+### Changed (breaking)
+
+- `CompassScorer` expects **linear-scale** expression; negative input raises,
+  log-looking input warns. CLI `run --normalize` no longer log-transforms;
+  Seurat `data` slot is converted with `expm1`; `scale.data` is refused.
+- Reaction score rows include `<id>_neg`; penalties cover every model reaction.
+- **`log2fc` is now `group1 / group2`** (positive = higher in group1), matching
+  Cohen's d and Seurat's convention. `compare_groups` also returns `cohens_d`.
+- CLI `differential` tests consistencies `-log(score + 1)` by default
+  (`--no-consistency` to opt out) and plots Cohen's d.
+- t-tests are Welch's (unequal variances).
+- `CompassConfig.cache_max_fluxes` / `precompute_gpr` are deprecated no-ops.
+- **Default LP solver is HiGHS** (`CompassConfig.solver="auto"`: HiGHS if
+  installed, else GLPK). `highspy`, `osqp` and `optlang>=1.8` are now
+  dependencies. Scores are identical to GLPK; ~8x faster on genome-scale
+  models (Mouse-GEM: 0.3 s vs 2.4 s per LP).
+
+### Added
+
+- `compute_reaction_consistencies`, `collapse_microclusters`.
+- Gene identifier matching via model gene `id`, `name` or annotations
+  (`CompassConfig.gene_id_source`, CLI `--gene-id-source`), with a match-rate
+  warning below 50%.
+- CLI: `run` writes `microclusters.csv`; `differential --microclusters`
+  tests per microcluster; `batch-correct --covariates`;
+  `trajectory --pseudotime` for transcriptome-derived pseudotime.
+- Enrichment `direction` filter ("up" / "down" / "both").
+- CLI `differential --sample-col <col>`: donor/sample-level pseudobulk
+  testing (`PseudoBulkAnalysis`, which now also returns `cohens_d`).
+- `map_gene_ids` / `load_gene_map` and CLI `run --gene-map` to translate
+  expression gene IDs (e.g. human -> mouse orthologs); warning when gene
+  matches differ from the model only in letter case (likely species mismatch).
+- `run --solver {auto,highs,glpk,cplex,gurobi}`; the solver used is recorded
+  in `config.json` and the result config.
+- Optional reaction selection to cut run time (`CompassConfig.select_subsystems`
+  / `select_reactions`, CLI `run --subsystems` / `--reactions-file`); the LP
+  still uses the whole model, default remains all reactions.
+- GO: `load_go_obo` / `GODag` and CLI `pathway --go-obo` propagate annotations
+  to ancestor terms (true-path rule); GO annotations matched to model genes via
+  `id` / `name` / annotations (`gene_id_source`), with a match-rate warning.
+
+---
+
 ## [0.2.0] – 2026-06-17
 
 ### Added

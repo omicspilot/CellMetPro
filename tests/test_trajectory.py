@@ -222,6 +222,9 @@ class TestTrajectoryDifferential:
 
         assert "padj" in diff.columns
         assert (diff["padj"] >= diff["pvalue"]).all()
+        # BH is monotone: sorted by p-value, adjusted values never decrease
+        ordered = diff.sort_values("pvalue")["padj"].to_numpy()
+        assert (np.diff(ordered) >= -1e-12).all()
 
 
 class TestFitTrajectoryGenes:
@@ -274,3 +277,51 @@ class TestClusterTrajectoryPatterns:
         clusters = cluster_trajectory_patterns(fit, n_clusters=4)
 
         assert all(isinstance(c, (int, np.integer)) for c in clusters.values)
+
+
+def test_dpt_recovers_linear_ordering():
+    """On a noisy 1-D path, DPT from one end follows the true order."""
+    rng = np.random.default_rng(0)
+    t = np.linspace(0, 1, 80)
+    data = np.vstack([np.sin(2 * t), np.cos(2 * t), t * 3]) + rng.normal(
+        0, 0.02, (3, 80)
+    )
+    scores = pd.DataFrame(data, columns=[f"c{i}" for i in range(80)])
+
+    pt = compute_pseudotime(scores, root_cell="c0", method="dpt")
+
+    rho = pd.Series(t).corr(pd.Series(pt.values), method="spearman")
+    assert rho > 0.95
+
+
+def test_trajectory_cli_external_pseudotime(tmp_path):
+    from cellmetpro.cli import main
+
+    rng = np.random.default_rng(1)
+    cells = [f"c{i}" for i in range(30)]
+    t = np.linspace(0, 1, 30)
+    scores = pd.DataFrame(
+        np.vstack([t * 5 + rng.normal(0, 0.1, 30), rng.random(30)]),
+        index=["R1", "R2"],
+        columns=cells,
+    )
+    scores.to_csv(tmp_path / "scores.csv")
+    pd.DataFrame({"cell_id": cells, "pseudotime": t}).to_csv(
+        tmp_path / "pt.csv", index=False
+    )
+
+    out = tmp_path / "traj"
+    rc = main(
+        [
+            "trajectory",
+            str(tmp_path / "scores.csv"),
+            "-o",
+            str(out),
+            "--pseudotime",
+            str(tmp_path / "pt.csv"),
+            "--differential",
+        ]
+    )
+    assert rc == 0
+    saved = pd.read_csv(out / "pseudotime.csv")
+    np.testing.assert_allclose(saved["pseudotime"], t)

@@ -41,7 +41,7 @@ def store_compass_result(
 
     - ``adata.obsm[f"X_{key}"]`` — reaction scores (cells × reactions, float32)
     - ``adata.obsm[f"X_{key}_penalties"]`` — reaction penalties (same shape)
-    - ``adata.uns[key]`` — reaction names and config summary
+    - ``adata.uns[key]`` — score and penalty reaction names, config summary
     - ``adata.obsm[f"X_{key}_uptake"]`` — uptake scores, if available
     - ``adata.obsm[f"X_{key}_secretion"]`` — secretion scores, if available
 
@@ -92,6 +92,8 @@ def store_compass_result(
     adata.uns[key] = {
         "reaction_names": list(result.reaction_scores.index),
         "n_reactions": len(result.reaction_scores),
+        # Penalties cover every model reaction (scores: reaction directions)
+        "penalty_reaction_names": list(result.reaction_penalties.index),
         "config": {
             "beta": cfg.beta,
             "and_function": cfg.and_function,
@@ -99,16 +101,26 @@ def store_compass_result(
             "lambda_penalty": cfg.lambda_penalty,
             "n_neighbors": cfg.n_neighbors,
             "solver": cfg.solver,
+            "exchange_limit": cfg.exchange_limit,
+            "gene_id_source": cfg.gene_id_source,
         },
     }
 
-    if result.uptake_scores is not None:
-        uptake = result.uptake_scores.reindex(columns=adata.obs_names).T
-        adata.obsm[f"X_{key}_uptake"] = uptake.values.astype(np.float32)
-
-    if result.secretion_scores is not None:
-        secretion = result.secretion_scores.reindex(columns=adata.obs_names).T
-        adata.obsm[f"X_{key}_secretion"] = secretion.values.astype(np.float32)
+    for suffix, frame in (
+        ("uptake", result.uptake_scores),
+        ("secretion", result.secretion_scores),
+    ):
+        if frame is None:
+            continue
+        # Guard against frames left at a different granularity (e.g. still
+        # indexed by microcluster): reindexing would silently yield all-NaN.
+        if len(adata.obs_names.intersection(frame.columns)) == 0:
+            raise ValueError(
+                f"No cells in common between adata and the COMPASS {suffix} "
+                "scores. Were they unpooled from microclusters?"
+            )
+        aligned = frame.reindex(columns=adata.obs_names).T
+        adata.obsm[f"X_{key}_{suffix}"] = aligned.values.astype(np.float32)
 
     logger.info(
         "Stored %d reaction scores for %d cells in adata (key='%s').",

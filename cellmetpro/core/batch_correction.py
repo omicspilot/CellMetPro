@@ -5,7 +5,7 @@ integrating metabolic profiles from multiple samples or experiments.
 
 Methods available:
 - Harmony: Fast integration using iterative clustering
-- ComBat: Empirical Bayes batch correction
+- ComBat: Empirical Bayes batch correction (via scanpy.pp.combat)
 - Simple centering: Per-batch mean centering
 
 References
@@ -75,6 +75,12 @@ def harmony_integrate(
     Notes
     -----
     Requires the ``harmonypy`` package: ``pip install harmonypy``
+
+    Harmony corrects a PCA embedding; mapping it back to reaction space with
+    the inverse PCA is an approximation (variance outside the kept components
+    is lost, and corrected values are no longer LP objectives). Prefer
+    modelling batch as a covariate for differential testing, and use the
+    corrected values for visualization / clustering.
     """
     try:
         import harmonypy as hm
@@ -107,11 +113,9 @@ def harmony_integrate(
         )
         return scores.copy()
 
-    # Transpose: cells x reactions for PCA
-    X = scores.T.values
-
-    # Handle NaN values
-    X = np.nan_to_num(X, nan=0.0)
+    # cells x reactions for PCA; NaN -> reaction mean (restored afterwards)
+    filled, nan_mask = _fill_nan_with_row_mean(scores.to_numpy(dtype=float))
+    X = filled.T
 
     # PCA reduction
     from sklearn.decomposition import PCA
@@ -140,8 +144,24 @@ def harmony_integrate(
     # Reconstruct full space using inverse PCA transform
     X_corrected = pca.inverse_transform(X_corrected_pca)
 
-    # Return as DataFrame with original structure
-    return pd.DataFrame(X_corrected.T, index=scores.index, columns=scores.columns)
+    corrected = X_corrected.T
+    corrected[nan_mask] = np.nan
+    return pd.DataFrame(corrected, index=scores.index, columns=scores.columns)
+
+
+def _fill_nan_with_row_mean(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Replace NaN (blocked directions / failed solves) by the reaction's mean.
+
+    Filling with 0 would inject artificial "perfectly consistent" values.
+    Returns the filled copy and the NaN mask so NaN can be restored afterwards.
+    """
+    mask = np.isnan(values)
+    if not mask.any():
+        return values.copy(), mask
+    with np.errstate(all="ignore"):
+        row_means = np.nanmean(np.where(mask, np.nan, values), axis=1, keepdims=True)
+    row_means = np.nan_to_num(row_means, nan=0.0)  # all-NaN rows
+    return np.where(mask, row_means, values), mask
 
 
 def combat_correct(
@@ -150,22 +170,26 @@ def combat_correct(
     covariates: pd.DataFrame | None = None,
     parametric: bool = True,
 ) -> pd.DataFrame:
-    """Apply ComBat batch correction.
+    """Apply ComBat batch correction (Johnson et al. 2007).
 
-    ComBat uses an empirical Bayes framework to adjust for batch effects
-    while preserving biological variation.
+    Uses ``scanpy.pp.combat`` (parametric empirical Bayes). Covariates listed
+    in ``covariates`` are protected, which matters when batch is partly
+    confounded with biology (e.g. condition).
 
     Parameters
     ----------
     scores : pd.DataFrame
-        Reaction scores matrix (reactions x cells).
+        Reaction scores matrix (reactions x cells). NaN entries are filled
+        with the reaction mean for the fit and restored as NaN in the output.
     batch_labels : array-like
         Batch labels for each cell.
     covariates : pd.DataFrame, optional
-        Covariates to preserve (e.g., cell type). Rows are cells.
+        Categorical covariates to preserve (e.g. condition, cell type); rows
+        are cells (index matching ``scores.columns``, or same order).
     parametric : bool, optional
-        Use parametric (True) or non-parametric (False) estimation.
-        Default True.
+        True (default): ComBat. False: per-batch standardization (centering
+        and scaling each batch); this is *not* non-parametric ComBat and is
+        kept only for backward compatibility.
 
     Returns
     -------
@@ -174,14 +198,10 @@ def combat_correct(
 
     Examples
     --------
-    >>> corrected = combat_correct(scores, batch_labels)
-
-    Notes
-    -----
-    This is a simplified implementation. For production use, consider
-    using pycombat or inmoose packages.
+    >>> corrected = combat_correct(scores, batch_labels, covariates=meta[["condition"]])
     """
-    # Ensure batch_labels is array
+    import warnings
+
     if isinstance(batch_labels, pd.Series):
         batch_labels = batch_labels.values
     batch_labels = np.asarray(batch_labels)
@@ -192,74 +212,65 @@ def combat_correct(
             f"number of cells ({scores.shape[1]})"
         )
 
-    # Get unique batches
     batches = np.unique(batch_labels)
-    n_batches = len(batches)
-
-    if n_batches < 2:
+    if len(batches) < 2:
         return scores.copy()
 
-    # Work with transposed data: cells x reactions
-    X = scores.T.values.copy()
-    X = np.nan_to_num(X, nan=0.0)
+    values, nan_mask = _fill_nan_with_row_mean(scores.to_numpy(dtype=float))
+    corrected = values.copy()
 
-    # Standardize
-    grand_mean = X.mean(axis=0)
-    grand_var = X.var(axis=0)
-    grand_var[grand_var == 0] = 1  # Avoid division by zero
-
-    # Compute batch-specific means and variances
-    batch_means = np.zeros((n_batches, X.shape[1]))
-    batch_vars = np.zeros((n_batches, X.shape[1]))
-    batch_sizes = np.zeros(n_batches)
-
-    for i, batch in enumerate(batches):
-        mask = batch_labels == batch
-        batch_sizes[i] = mask.sum()
-        batch_means[i] = X[mask].mean(axis=0)
-        batch_vars[i] = X[mask].var(axis=0)
-
-    # Standardize each feature
-    X_std = (X - grand_mean) / np.sqrt(grand_var)
+    # ComBat divides by per-feature variance: leave constant reactions as-is
+    variable = values.std(axis=1) > 0
 
     if parametric:
-        # Parametric ComBat
-        # Estimate gamma (location) and delta (scale) for each batch
-        gamma_hat = batch_means - grand_mean
-        delta_hat = batch_vars / grand_var
-        delta_hat[delta_hat == 0] = 1
+        import anndata as ad
+        import scanpy as sc
 
-        # Empirical Bayes shrinkage (simplified)
-        gamma_bar = gamma_hat.mean(axis=0)
-        delta_bar = delta_hat.mean(axis=0)
+        obs = pd.DataFrame(
+            {"batch": pd.Categorical(batch_labels.astype(str))},
+            index=scores.columns.astype(str),
+        )
+        covariate_names: list[str] | None = None
+        if covariates is not None:
+            cov = covariates.copy()
+            if cov.index.isin(scores.columns).all() and len(cov) >= scores.shape[1]:
+                cov = cov.loc[scores.columns]
+            elif len(cov) != scores.shape[1]:
+                raise ValueError("covariates must have one row per cell")
+            # Treatment-coded numeric dummies: scanpy full-dummy-codes
+            # categorical covariates, which is collinear with the batch
+            # indicators (singular design).
+            dummies = pd.get_dummies(
+                cov.astype(str), drop_first=True, dtype=float, prefix_sep="="
+            )
+            dummies.index = obs.index
+            covariate_names = [f"cov:{c}" for c in dummies.columns]
+            obs[covariate_names] = dummies.to_numpy()
 
-        # Apply correction
-        X_corrected = X_std.copy()
-        for i, batch in enumerate(batches):
-            mask = batch_labels == batch
-            # Adjust for batch effect
-            gamma_star = 0.5 * gamma_hat[i] + 0.5 * gamma_bar  # Shrinkage
-            delta_star = 0.5 * delta_hat[i] + 0.5 * delta_bar
-
-            X_corrected[mask] = (
-                X_std[mask] - gamma_star / np.sqrt(grand_var)
-            ) / np.sqrt(delta_star)
-
+        adata = ad.AnnData(values[variable].T, obs=obs)
+        sc.pp.combat(adata, key="batch", covariates=covariate_names)
+        corrected[variable] = np.asarray(adata.X).T
     else:
-        # Non-parametric: simple mean/variance centering
-        X_corrected = X_std.copy()
-        for i, batch in enumerate(batches):
-            mask = batch_labels == batch
-            batch_data = X_std[mask]
-            batch_mean = batch_data.mean(axis=0)
-            batch_std = batch_data.std(axis=0)
-            batch_std[batch_std == 0] = 1
-            X_corrected[mask] = (batch_data - batch_mean) / batch_std
+        warnings.warn(
+            "combat_correct(parametric=False) performs per-batch "
+            "standardization, not ComBat.",
+            UserWarning,
+            stacklevel=2,
+        )
+        grand_mean = values.mean(axis=1, keepdims=True)
+        grand_std = values.std(axis=1, keepdims=True)
+        grand_std[grand_std == 0] = 1
+        for batch in batches:
+            cols = batch_labels == batch
+            block = values[:, cols]
+            block_std = block.std(axis=1, keepdims=True)
+            block_std[block_std == 0] = 1
+            corrected[:, cols] = (
+                block - block.mean(axis=1, keepdims=True)
+            ) / block_std * grand_std + grand_mean
 
-    # Rescale to original scale
-    X_final = X_corrected * np.sqrt(grand_var) + grand_mean
-
-    return pd.DataFrame(X_final.T, index=scores.index, columns=scores.columns)
+    corrected[nan_mask] = np.nan
+    return pd.DataFrame(corrected, index=scores.index, columns=scores.columns)
 
 
 def center_batches(
@@ -351,9 +362,8 @@ def compute_integration_metrics(
         batch_labels = batch_labels.values
     batch_labels = np.asarray(batch_labels)
 
-    # Transpose for cell-centric analysis
-    X = scores.T.values
-    X = np.nan_to_num(X, nan=0.0)
+    # Cell-centric (cells x reactions); NaN -> reaction mean, not 0
+    X = _fill_nan_with_row_mean(scores.to_numpy(dtype=float))[0].T
 
     # PCA reduction for efficiency
     from sklearn.decomposition import PCA

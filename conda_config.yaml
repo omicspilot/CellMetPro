@@ -44,4 +44,6 @@ dependencies:
   - pip
   - pip:
     - cobra>=0.29
+    - highspy>=1.7  # default LP solver (HiGHS)
+    - osqp>=0.6  # needed by optlang's HiGHS ("hybrid") interface
     - pyarrow  # for parquet support

@@ -218,3 +218,50 @@ class TestHarmonyIntegrate:
         corrected = harmony_integrate(scores, batch_labels, max_iter=2)
 
         assert corrected.shape == scores.shape
+
+
+class TestCombatCorrectness:
+    def test_removes_batch_shift(self):
+        rng = np.random.default_rng(0)
+        scores = pd.DataFrame(rng.normal(5, 1, (10, 80)))
+        scores.iloc[:, 40:] += 3.0
+        batches = ["b1"] * 40 + ["b2"] * 40
+
+        corrected = combat_correct(scores, batches)
+
+        gap_before = (scores.iloc[:, 40:].mean(1) - scores.iloc[:, :40].mean(1)).abs()
+        gap_after = (
+            corrected.iloc[:, 40:].mean(1) - corrected.iloc[:, :40].mean(1)
+        ).abs()
+        assert (gap_after < 0.2 * gap_before).all()
+
+    def test_covariate_effect_is_preserved(self):
+        """Condition partly confounded with batch must survive correction."""
+        rng = np.random.default_rng(1)
+        n = 120
+        batch = np.array(["b1"] * 60 + ["b2"] * 60)
+        condition = np.array(["ctl"] * 45 + ["trt"] * 15 + ["ctl"] * 15 + ["trt"] * 45)
+        scores = pd.DataFrame(rng.normal(5, 0.5, (8, n)))
+        scores.loc[:, condition == "trt"] += 2.0  # biology
+        scores.loc[:, batch == "b2"] += 1.0  # batch
+        cov = pd.DataFrame({"condition": condition}, index=scores.columns)
+
+        corrected = combat_correct(scores, batch, covariates=cov)
+
+        effect = corrected.loc[:, condition == "trt"].mean(1) - corrected.loc[
+            :, condition == "ctl"
+        ].mean(1)
+        assert (effect > 1.5).all()
+
+    def test_nan_preserved_not_zero_filled(self):
+        rng = np.random.default_rng(2)
+        scores = pd.DataFrame(rng.normal(5, 1, (6, 40)))
+        scores.iloc[0, 3] = np.nan
+        scores.iloc[1, :] = np.nan  # fully blocked reaction
+        batches = ["b1"] * 20 + ["b2"] * 20
+
+        corrected = combat_correct(scores, batches)
+
+        assert np.isnan(corrected.iloc[0, 3])
+        assert corrected.iloc[1].isna().all()
+        assert corrected.drop(index=[1]).drop(columns=[3]).notna().all().all()

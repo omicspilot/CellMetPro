@@ -13,7 +13,12 @@ from .clustering import (
     evaluate_clustering,
     find_optimal_clusters,
 )
-from .differential import DifferentialAnalysis, PseudoBulkAnalysis
+from .differential import (
+    DifferentialAnalysis,
+    PseudoBulkAnalysis,
+    collapse_microclusters,
+    compute_reaction_consistencies,
+)
 from .pathway import PathwayAnalyzer
 from .perturbation import (
     compare_flux_distributions,
@@ -36,6 +41,8 @@ __all__ = [
     "MetabolicClustering",
     "DifferentialAnalysis",
     "PseudoBulkAnalysis",
+    "compute_reaction_consistencies",
+    "collapse_microclusters",
     "PathwayAnalyzer",
     # Clustering utilities
     "find_optimal_clusters",

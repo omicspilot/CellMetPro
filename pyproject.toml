@@ -37,6 +37,9 @@ dependencies = [
     "statsmodels>=0.14",
     "umap-learn>=0.5",
     "cobra>=0.26",
+    "optlang>=1.8",  # 'hybrid' interface = HiGHS for LPs
+    "highspy>=1.7",  # default LP solver (~8x faster than GLPK on GEMs)
+    "osqp>=0.6",  # required by optlang's hybrid interface
     "rich-argparse>=1.4",
     "argcomplete>=3.1",
 ]

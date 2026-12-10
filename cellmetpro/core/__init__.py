@@ -33,6 +33,7 @@ from .fba import (
     find_blocked_reactions,
     find_essential_reactions,
 )
+from .gene_mapping import load_gene_map, map_gene_ids
 from .microclustering import (
     MicroclusterConfig,
     MicroclusterResult,
@@ -53,6 +54,9 @@ __all__ = [
     "CompassResult",
     "CompassScorer",
     "run_compass",
+    # Gene identifiers
+    "load_gene_map",
+    "map_gene_ids",
     # FBA
     "FluxBalanceAnalyzer",
     "apply_media",

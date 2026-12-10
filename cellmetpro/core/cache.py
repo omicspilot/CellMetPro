@@ -85,9 +85,15 @@ class CompassCache:
         CompassCache
             Cache instance with model-specific ID.
         """
-        # Create hash from model properties
-        model_str = f"{model.id}_{len(model.reactions)}_{len(model.metabolites)}"
-        model_hash = hashlib.md5(model_str.encode()).hexdigest()[:12]
+        # Hash everything max fluxes depend on: reactions, stoichiometry and
+        # bounds (media / exchange limits change max fluxes)
+        digest = hashlib.md5(model.id.encode())
+        for rxn in sorted(model.reactions, key=lambda r: r.id):
+            stoichiometry = sorted((m.id, c) for m, c in rxn.metabolites.items())
+            digest.update(
+                f"{rxn.id}|{rxn.lower_bound}|{rxn.upper_bound}|{stoichiometry}".encode()
+            )
+        model_hash = digest.hexdigest()[:12]
         model_id = f"{model.id}_{model_hash}"
 
         return cls(cache_dir=cache_dir, model_id=model_id)

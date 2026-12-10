@@ -6,15 +6,138 @@ reactions and pathways between cell populations or conditions.
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
 from scipy import stats
-from statsmodels.stats.multitest import multipletests
+
+from cellmetpro.analysis._multitest import adjust_pvalues
 
 if TYPE_CHECKING:
     pass
+
+# Sign convention for every two-group statistic in this module (as Seurat's
+# FindMarkers): "group1 vs group2", positive = higher in group1.
+
+
+def compute_reaction_consistencies(
+    reaction_scores: pd.DataFrame, min_range: float = 1e-3
+) -> pd.DataFrame:
+    """Turn COMPASS scores (penalties) into consistencies (higher = more active).
+
+    Follows the COMPASS postprocessing (Wagner et al. 2021): ``-log(score + 1)``,
+    drop reactions whose range across cells is below ``min_range`` (constant or
+    fully blocked), then shift so the global minimum is 0.
+
+    Parameters
+    ----------
+    reaction_scores : pd.DataFrame
+        COMPASS reaction scores (reactions x cells); NaN allowed.
+    min_range : float, default 1e-3
+        Minimum max - min across cells for a reaction to be kept.
+
+    Returns
+    -------
+    pd.DataFrame
+        Consistencies (reactions x cells), non-negative, higher = more
+        consistent with expression.
+    """
+    if (reaction_scores.to_numpy() < 0).any():
+        raise ValueError(
+            "COMPASS scores must be non-negative; were these already transformed "
+            "or batch-corrected?"
+        )
+    consistencies = -np.log(reaction_scores + 1)
+    spread = consistencies.max(axis=1) - consistencies.min(axis=1)
+    consistencies = consistencies.loc[spread >= min_range]  # NaN spread dropped
+    if consistencies.empty:
+        return consistencies
+    return consistencies - np.nanmin(consistencies.to_numpy())
+
+
+def collapse_microclusters(
+    reaction_scores: pd.DataFrame,
+    groups: pd.Series,
+    cell_to_cluster: pd.Series,
+    max_impurity: float = 0.1,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Collapse cell-level scores to one observation per microcluster.
+
+    After microclustering every cell of a microcluster carries identical
+    scores, so cell-level tests count each microcluster ~cells_per_cluster
+    times (pseudoreplication) and p-values become far too small. Testing at
+    the microcluster level removes the duplication.
+
+    Parameters
+    ----------
+    reaction_scores : pd.DataFrame
+        Scores (reactions x cells).
+    groups : pd.Series
+        Group label per cell.
+    cell_to_cluster : pd.Series
+        Microcluster ID per cell.
+    max_impurity : float, default 0.1
+        Warn when a microcluster's minority-group fraction exceeds this.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.Series]
+        Scores (reactions x microclusters) and the majority group label of
+        each microcluster.
+    """
+    cells = reaction_scores.columns.intersection(groups.index).intersection(
+        cell_to_cluster.index
+    )
+    if len(cells) == 0:
+        raise ValueError("No cells shared by scores, groups and microclusters")
+
+    clusters = cell_to_cluster[cells]
+    collapsed = reaction_scores[cells].T.groupby(clusters.values).mean().T
+
+    labels = groups[cells].groupby(clusters.values)
+    majority = labels.agg(lambda g: g.value_counts().idxmax())
+    impurity = labels.agg(lambda g: 1 - g.value_counts(normalize=True).max())
+    n_mixed = int((impurity > max_impurity).sum())
+    if n_mixed:
+        warnings.warn(
+            f"{n_mixed}/{len(impurity)} microclusters mix groups (minority > "
+            f"{max_impurity:.0%}); they are assigned to their majority group. "
+            f"Consider microclustering within each group.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return collapsed, majority.reindex(collapsed.columns)
+
+
+def count_duplicate_cells(reaction_scores: pd.DataFrame) -> int:
+    """Number of cells whose score vector duplicates an earlier cell's."""
+    hashes = pd.util.hash_pandas_object(reaction_scores.T, index=False)
+    return int(hashes.duplicated().sum())
+
+
+def _pooled_std(values1: np.ndarray, values2: np.ndarray) -> float:
+    """Pooled SD of the finite values; NaN with fewer than 2 per group."""
+    values1 = values1[~np.isnan(values1)]
+    values2 = values2[~np.isnan(values2)]
+    n1, n2 = len(values1), len(values2)
+    if n1 < 2 or n2 < 2:
+        return np.nan
+    pooled_var = (
+        (n1 - 1) * np.var(values1, ddof=1) + (n2 - 1) * np.var(values2, ddof=1)
+    ) / (n1 + n2 - 2)
+    return float(np.sqrt(pooled_var))
+
+
+def _cohens_d(values1: np.ndarray, values2: np.ndarray) -> float:
+    """Cohen's d (group1 - group2) on finite values; NaN if undefined."""
+    pooled = _pooled_std(values1, values2)
+    if np.isnan(pooled):
+        return np.nan
+    if pooled == 0:
+        return 0.0
+    return float((np.nanmean(values1) - np.nanmean(values2)) / pooled)
 
 
 class DifferentialAnalysis:
@@ -63,7 +186,11 @@ class DifferentialAnalysis:
         -------
         pd.DataFrame
             Results with columns: reaction, group1_mean, group2_mean,
-            log2fc, pvalue, padj_bh, padj_bonf.
+            log2fc, cohens_d, statistic, pvalue, padj_bh, padj_bonf.
+            Effects are "group1 vs group2" (positive = higher in group1).
+            For COMPASS output, pass consistencies (see
+            :func:`compute_reaction_consistencies`) so that higher means more
+            active; raw scores are penalties (higher = less active).
         """
 
         valid_methods = {"wilcoxon", "ttest", "mannwhitneyu"}
@@ -91,18 +218,21 @@ class DifferentialAnalysis:
             mean1 = np.mean(scores1)
             mean2 = np.mean(scores2)
 
-            # log2 for change
+            # group1 vs group2 (positive = higher in group1). Only meaningful
+            # for positive, ratio-scale values; prefer cohens_d for scores.
             epsilon = 1e-9
-            log2fc = np.log2((mean2 + epsilon) / (mean1 + epsilon))
+            log2fc = np.log2((mean1 + epsilon) / (mean2 + epsilon))
 
             # run statistical test
             if method == "wilcoxon":
-                stat, pval = stats.ranksums(scores1, scores2)
+                stat, pval = stats.ranksums(scores1, scores2, nan_policy="omit")
             elif method == "ttest":
-                stat, pval = stats.ttest_ind(scores1, scores2)
+                stat, pval = stats.ttest_ind(
+                    scores1, scores2, equal_var=False, nan_policy="omit"
+                )
             elif method == "mannwhitneyu":
                 stat, pval = stats.mannwhitneyu(
-                    scores1, scores2, alternative="two-sided"
+                    scores1, scores2, alternative="two-sided", nan_policy="omit"
                 )
 
             results.append(
@@ -111,6 +241,10 @@ class DifferentialAnalysis:
                     "group1_mean": mean1,
                     "group2_mean": mean2,
                     "log2fc": log2fc,
+                    "cohens_d": _cohens_d(
+                        np.asarray(scores1, dtype=float),
+                        np.asarray(scores2, dtype=float),
+                    ),
                     "statistic": stat,
                     "pvalue": pval,
                 }
@@ -119,9 +253,9 @@ class DifferentialAnalysis:
         # FDR correction
         results_df = pd.DataFrame(results)
         # Benjamini-Hochberg (less strict)
-        _, padj_bh, _, _ = multipletests(results_df["pvalue"], method="fdr_bh")
+        padj_bh = adjust_pvalues(results_df["pvalue"], method="fdr_bh")
         # Bonferroni (more strict)
-        _, padj_bonf, _, _ = multipletests(results_df["pvalue"], method="bonferroni")
+        padj_bonf = adjust_pvalues(results_df["pvalue"], method="bonferroni")
 
         results_df["padj_bh"] = padj_bh
         results_df["padj_bonf"] = padj_bonf
@@ -217,33 +351,20 @@ class DifferentialAnalysis:
         cells1 = group_labels[group_labels == group1].index
         cells2 = group_labels[group_labels == group2].index
 
-        n1 = len(cells1)
-        n2 = len(cells2)
-
         results = []
         for reaction_id in scores.index:
-            scores1 = scores.loc[reaction_id, cells1].values
-            scores2 = scores.loc[reaction_id, cells2].values
-
-            mean1 = np.mean(scores1)
-            mean2 = np.mean(scores2)
-            std1 = np.std(scores1, ddof=1)
-            std2 = np.std(scores2, ddof=1)
-
-            # Pooled standard deviation
-            pooled_std = np.sqrt(
-                ((n1 - 1) * std1**2 + (n2 - 1) * std2**2) / (n1 + n2 - 2)
-            )
-
-            # Cohen's d (avoid division by zero)
-            if pooled_std > 0:
-                cohens_d = (mean1 - mean2) / pooled_std
-            else:
-                cohens_d = 0.0
+            scores1 = scores.loc[reaction_id, cells1].to_numpy(dtype=float)
+            scores2 = scores.loc[reaction_id, cells2].to_numpy(dtype=float)
+            cohens_d = _cohens_d(scores1, scores2)
+            pooled_std = _pooled_std(scores1, scores2)
+            mean1 = np.nanmean(scores1) if np.isfinite(scores1).any() else np.nan
+            mean2 = np.nanmean(scores2) if np.isfinite(scores2).any() else np.nan
 
             # Interpretation
             abs_d = abs(cohens_d)
-            if abs_d < 0.2:
+            if np.isnan(abs_d):
+                interpretation = "undefined"
+            elif abs_d < 0.2:
                 interpretation = "negligible"
             elif abs_d < 0.5:
                 interpretation = "small"
@@ -337,9 +458,9 @@ class DifferentialAnalysis:
 
             # Run statistical test
             if method == "anova":
-                stat, pval = stats.f_oneway(*group_scores)
+                stat, pval = stats.f_oneway(*group_scores, nan_policy="omit")
             else:  # kruskal
-                stat, pval = stats.kruskal(*group_scores)
+                stat, pval = stats.kruskal(*group_scores, nan_policy="omit")
 
             # Compute group statistics
             row = {
@@ -360,8 +481,8 @@ class DifferentialAnalysis:
 
         # FDR correction
         results_df = pd.DataFrame(results)
-        _, padj_bh, _, _ = multipletests(results_df["pvalue"], method="fdr_bh")
-        _, padj_bonf, _, _ = multipletests(results_df["pvalue"], method="bonferroni")
+        padj_bh = adjust_pvalues(results_df["pvalue"], method="fdr_bh")
+        padj_bonf = adjust_pvalues(results_df["pvalue"], method="bonferroni")
 
         results_df["padj_bh"] = padj_bh
         results_df["padj_bonf"] = padj_bonf
@@ -431,7 +552,8 @@ class DifferentialAnalysis:
             raise ValueError("Need at least 2 groups for comparison")
 
         # Get scores for each group
-        group_data = {g: scores[group_labels == g].values for g in groups}
+        # Blocked / failed reactions are NaN: rank-based tests need finite values
+        group_data = {g: scores[group_labels == g].dropna().values for g in groups}
 
         if method == "tukey":
             return self._posthoc_tukey(group_data, groups)
@@ -686,7 +808,11 @@ class DifferentialAnalysis:
                 result["group2"] = g2
                 all_results.append(result)
 
-        return pd.concat(all_results, ignore_index=True)
+        combined = pd.concat(all_results, ignore_index=True)
+        # Correct across every test performed, not per pair
+        combined["padj_bh"] = adjust_pvalues(combined["pvalue"], method="fdr_bh")
+        combined["padj_bonf"] = adjust_pvalues(combined["pvalue"], method="bonferroni")
+        return combined
 
 
 class PseudoBulkAnalysis:
@@ -737,7 +863,9 @@ class PseudoBulkAnalysis:
         Parameters
         ----------
         method : str
-            Aggregation function: ``"mean"`` (default) or ``"sum"``.
+            Aggregation function: ``"mean"`` (default) or ``"sum"``. ``"sum"``
+            scales with the number of cells per sample, which is meaningless
+            for COMPASS scores; use it only for count-like inputs.
 
         Returns
         -------
@@ -769,6 +897,13 @@ class PseudoBulkAnalysis:
                 )
             sample_group_map[s] = g
 
+        if method == "sum":
+            warnings.warn(
+                "Pseudo-bulk 'sum' depends on cells per sample; use 'mean' for "
+                "COMPASS scores.",
+                UserWarning,
+                stacklevel=2,
+            )
         agg_func = np.mean if method == "mean" else np.sum
         pseudobulk = {
             sample: scores.loc[:, sample_labels[sample_labels == sample].index].apply(
@@ -805,8 +940,8 @@ class PseudoBulkAnalysis:
         -------
         pd.DataFrame
             Results with columns: reaction, group1_mean, group2_mean, log2fc,
-            statistic, pvalue, padj_bh, padj_bonf, group1_n_samples,
-            group2_n_samples.
+            cohens_d (between sample means), statistic, pvalue, padj_bh,
+            padj_bonf, group1_n_samples, group2_n_samples.
 
         Raises
         ------
@@ -836,23 +971,36 @@ class PseudoBulkAnalysis:
                 f"Group '{group2}' has {len(samples2)} sample(s). "
                 "Need at least 2 biological replicates for pseudo-bulk analysis."
             )
+        if method != "ttest" and min(len(samples1), len(samples2)) < 4:
+            # e.g. Mann-Whitney 2 vs 2: smallest two-sided p is 0.33; and the
+            # ranksums normal approximation is invalid at this size
+            warnings.warn(
+                f"Rank tests with {len(samples1)} vs {len(samples2)} samples "
+                f"cannot reach p < 0.05 (need >= 4 per group); use method='ttest'.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         results = []
         for reaction_id in pseudobulk.index:
             vals1 = pseudobulk.loc[reaction_id, samples1].values
             vals2 = pseudobulk.loc[reaction_id, samples2].values
 
-            mean1 = np.mean(vals1)
-            mean2 = np.mean(vals2)
+            mean1 = np.nanmean(vals1)
+            mean2 = np.nanmean(vals2)
             epsilon = 1e-9
-            log2fc = np.log2((mean2 + epsilon) / (mean1 + epsilon))
+            log2fc = np.log2((mean1 + epsilon) / (mean2 + epsilon))
 
             if method == "ttest":
-                stat, pval = stats.ttest_ind(vals1, vals2)
+                stat, pval = stats.ttest_ind(
+                    vals1, vals2, equal_var=False, nan_policy="omit"
+                )
             elif method == "wilcoxon":
-                stat, pval = stats.ranksums(vals1, vals2)
+                stat, pval = stats.ranksums(vals1, vals2, nan_policy="omit")
             else:  # mannwhitneyu
-                stat, pval = stats.mannwhitneyu(vals1, vals2, alternative="two-sided")
+                stat, pval = stats.mannwhitneyu(
+                    vals1, vals2, alternative="two-sided", nan_policy="omit"
+                )
 
             results.append(
                 {
@@ -860,6 +1008,7 @@ class PseudoBulkAnalysis:
                     "group1_mean": mean1,
                     "group2_mean": mean2,
                     "log2fc": log2fc,
+                    "cohens_d": _cohens_d(vals1.astype(float), vals2.astype(float)),
                     "statistic": stat,
                     "pvalue": pval,
                     "group1_n_samples": len(samples1),
@@ -868,8 +1017,8 @@ class PseudoBulkAnalysis:
             )
 
         results_df = pd.DataFrame(results)
-        _, padj_bh, _, _ = multipletests(results_df["pvalue"], method="fdr_bh")
-        _, padj_bonf, _, _ = multipletests(results_df["pvalue"], method="bonferroni")
+        padj_bh = adjust_pvalues(results_df["pvalue"], method="fdr_bh")
+        padj_bonf = adjust_pvalues(results_df["pvalue"], method="bonferroni")
         results_df["padj_bh"] = padj_bh
         results_df["padj_bonf"] = padj_bonf
 
@@ -940,9 +1089,9 @@ class PseudoBulkAnalysis:
             ]
 
             if method == "anova":
-                stat, pval = stats.f_oneway(*group_vals)
+                stat, pval = stats.f_oneway(*group_vals, nan_policy="omit")
             else:
-                stat, pval = stats.kruskal(*group_vals)
+                stat, pval = stats.kruskal(*group_vals, nan_policy="omit")
 
             row: dict = {
                 "reaction": reaction_id,
@@ -959,8 +1108,8 @@ class PseudoBulkAnalysis:
             results.append(row)
 
         results_df = pd.DataFrame(results)
-        _, padj_bh, _, _ = multipletests(results_df["pvalue"], method="fdr_bh")
-        _, padj_bonf, _, _ = multipletests(results_df["pvalue"], method="bonferroni")
+        padj_bh = adjust_pvalues(results_df["pvalue"], method="fdr_bh")
+        padj_bonf = adjust_pvalues(results_df["pvalue"], method="bonferroni")
         results_df["padj_bh"] = padj_bh
         results_df["padj_bonf"] = padj_bonf
 

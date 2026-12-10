@@ -252,7 +252,7 @@ class MetabolicClustering:
         method : str
             Clustering method:
             - 'leiden': Graph-based community detection (default)
-            - 'louvain': Modularity-based community detection
+            - 'louvain': Louvain (igraph multilevel) community detection
             - 'kmeans': K-means clustering
             - 'minibatch_kmeans': Memory-efficient K-means for large datasets
             - 'hierarchical': Agglomerative hierarchical clustering
@@ -364,13 +364,16 @@ class MetabolicClustering:
                 resolution_parameter=resolution,
                 seed=42,
             )
-        else:  # louvain
-            partition = leidenalg.find_partition(
-                g,
-                leidenalg.ModularityVertexPartition,
-                weights="weight",
-                seed=42,
-            )
+        else:  # louvain: igraph's multilevel (Louvain) algorithm, with resolution
+            import random
+
+            ig.set_random_number_generator(random.Random(42))
+            try:
+                partition = g.community_multilevel(
+                    weights="weight", resolution=resolution
+                )
+            finally:
+                ig.set_random_number_generator(random)
 
         return np.array(partition.membership)
 
@@ -469,8 +472,9 @@ class MetabolicClustering:
 
                 import logging
 
-                logging.getLogger(__name__).info(
-                    f"DBSCAN: assigned {n_noise} noise points to nearest clusters"
+                logging.getLogger(__name__).warning(
+                    f"DBSCAN: {n_noise}/{len(labels)} points were noise (outliers) "
+                    f"and were assigned to their nearest cluster"
                 )
             else:
                 # All points are noise - assign to cluster 0
@@ -509,6 +513,12 @@ class MetabolicClustering:
         if -1 in labels:
             noise_mask = labels == -1
             if labels.max() >= 0:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    f"HDBSCAN: {noise_mask.sum()}/{len(labels)} points were noise "
+                    f"(outliers) and were assigned to their nearest cluster"
+                )
                 non_noise_mask = ~noise_mask
                 nn = NearestNeighbors(n_neighbors=1, metric="euclidean")
                 nn.fit(data[non_noise_mask])
@@ -523,6 +533,7 @@ class MetabolicClustering:
     def get_cluster_markers(
         self,
         n_top: int = 10,
+        higher_is_active: bool = False,
     ) -> pd.DataFrame:
         """Identify top marker reactions for each cluster.
 
@@ -530,11 +541,16 @@ class MetabolicClustering:
         ----------
         n_top : int
             Number of top markers per cluster.
+        higher_is_active : bool, default False
+            False for raw COMPASS scores (penalties: lower = more active, so
+            markers are the most *negative* differences); True for
+            consistencies or other activity-like values.
 
         Returns
         -------
         pd.DataFrame
             Marker reactions with cluster, reaction, and score columns.
+            ``score_diff`` = cluster mean - mean of all other cells.
         """
         if self.labels is None:
             raise ValueError("Must run cluster() first")
@@ -547,16 +563,16 @@ class MetabolicClustering:
             cluster_mask = self.labels == cluster_id
             other_mask = ~cluster_mask
 
-            # Compare mean scores
-            cluster_mean = self._data[cluster_mask].mean(axis=0)
-            other_mean = self._data[other_mask].mean(axis=0)
-
-            # Score = difference in means (lower penalty = more active)
-            # Negative score means more active in cluster
+            # Compare mean scores (NaN = blocked direction: ignored)
+            cluster_mean = np.nanmean(self._data[cluster_mask], axis=0)
+            other_mean = np.nanmean(self._data[other_mask], axis=0)
             scores = cluster_mean - other_mean
 
-            # Get top markers (most negative = most active in cluster)
-            top_indices = np.argsort(scores)[:n_top]
+            # Most active in cluster first; NaN differences sort last
+            ranking = -scores if higher_is_active else scores
+            top_indices = np.argsort(np.where(np.isnan(ranking), np.inf, ranking))[
+                :n_top
+            ]
 
             for idx in top_indices:
                 results.append(

@@ -764,3 +764,29 @@ def test_metabolic_clustering_inf_values():
         assert not np.any(np.isinf(pca_result))
     except ValueError:
         pass  # Also acceptable to reject inf values
+
+
+def test_louvain_uses_resolution(reaction_scores):
+    """Louvain must honour resolution (it used to be ignored)."""
+    pytest.importorskip("igraph")
+    pytest.importorskip("leidenalg")
+    mc = MetabolicClustering(reaction_scores)
+    mc.compute_pca(n_components=5)
+    low = len(np.unique(mc.cluster(method="louvain", resolution=0.05)))
+    high = len(np.unique(mc.cluster(method="louvain", resolution=5.0)))
+    assert high > low
+
+
+def test_cluster_markers_direction(reaction_scores):
+    """Raw penalties: markers are lowest values; activity-like: highest."""
+    mc = MetabolicClustering(reaction_scores, n_clusters=3)
+    mc.cluster(method="kmeans", use_pca=False)
+    cluster_of_cell0 = mc.labels[0]  # cells 0-9 have high R0-R3
+
+    as_activity = mc.get_cluster_markers(n_top=4, higher_is_active=True)
+    top = as_activity[as_activity["cluster"] == cluster_of_cell0]["reaction"]
+    assert set(top) == {"R0", "R1", "R2", "R3"}
+
+    as_penalty = mc.get_cluster_markers(n_top=4)
+    top = as_penalty[as_penalty["cluster"] == cluster_of_cell0]
+    assert (top["score_diff"] < 0).all()

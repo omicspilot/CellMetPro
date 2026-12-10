@@ -25,6 +25,8 @@ import pandas as pd
 from scipy import stats
 from sklearn.neighbors import NearestNeighbors
 
+from cellmetpro.analysis._multitest import adjust_pvalues
+
 if TYPE_CHECKING:
     pass
 
@@ -46,13 +48,22 @@ def compute_pseudotime(
     scores : pd.DataFrame
         Reaction scores matrix (reactions x cells).
     root_cell : str or int, optional
-        Root cell for pseudotime (cell name or index).
-        If None, automatically selects based on extreme PC1 value.
+        Root cell for pseudotime (cell name or index). If None, the cell with
+        the lowest PC1 is used; PC signs are arbitrary, so the *direction* of
+        pseudotime is then arbitrary too. Pass a biologically chosen root.
     method : str, optional
         Pseudotime inference method:
-        - "dpt": Diffusion pseudotime
-        - "principal_curve": Principal curve projection
+        - "dpt": Diffusion pseudotime (Haghverdi et al. 2016, via scanpy)
+        - "principal_curve": arc length along cells ordered by PC1 (a fast
+          approximation, not a fitted principal curve)
         - "correlation": Correlation-based ordering
+
+    Notes
+    -----
+    Testing reactions against a pseudotime computed from the same scores is
+    circular (double dipping). For inference, compute pseudotime from the
+    transcriptome (e.g. scanpy / Monocle) and pass it to
+    :func:`trajectory_differential`.
     n_neighbors : int, optional
         Number of neighbors for graph construction. Default 15.
     n_components : int, optional
@@ -76,9 +87,12 @@ def compute_pseudotime(
     """
     from sklearn.decomposition import PCA
 
-    # Transpose: cells x reactions
-    X = scores.T.values
-    X = np.nan_to_num(X, nan=0.0)
+    # cells x reactions; NaN (blocked) -> reaction mean, not 0
+    values = scores.to_numpy(dtype=float)
+    row_means = np.nan_to_num(
+        np.nanmean(np.where(np.isnan(values), np.nan, values), axis=1)
+    )
+    X = np.where(np.isnan(values), row_means[:, None], values).T
     cell_names = scores.columns
 
     # PCA reduction
@@ -88,8 +102,12 @@ def compute_pseudotime(
 
     # Determine root cell
     if root_cell is None:
-        # Use cell with most extreme PC1 value
+        # Cell with the lowest PC1; PC sign is arbitrary -> so is direction
         root_idx = int(np.argmin(X_pca[:, 0]))
+        logger.warning(
+            f"No root cell given: using {cell_names[root_idx]} (lowest PC1). "
+            f"The direction of pseudotime is arbitrary; pass root_cell."
+        )
     elif isinstance(root_cell, str):
         root_idx = int(np.where(cell_names == root_cell)[0][0])
     else:
@@ -104,8 +122,11 @@ def compute_pseudotime(
     else:
         raise ValueError(f"Unknown method: {method}")
 
-    # Normalize to [0, 1]
-    pt_min, pt_max = pseudotime_values.min(), pseudotime_values.max()
+    # Normalize to [0, 1] (cells unreachable from the root stay NaN)
+    pseudotime_values = np.where(
+        np.isfinite(pseudotime_values), pseudotime_values, np.nan
+    )
+    pt_min, pt_max = np.nanmin(pseudotime_values), np.nanmax(pseudotime_values)
     if pt_max > pt_min:
         pseudotime_values = (pseudotime_values - pt_min) / (pt_max - pt_min)
 
@@ -118,10 +139,7 @@ def _compute_dpt(
     n_neighbors: int = 15,
     n_dcs: int = 10,
 ) -> np.ndarray:
-    """Compute diffusion pseudotime using eigendecomposition.
-
-    This implementation follows the approach from Haghverdi et al. (2016),
-    computing diffusion pseudotime via diffusion components.
+    """Diffusion pseudotime (Haghverdi et al. 2016) via ``scanpy.tl.dpt``.
 
     Parameters
     ----------
@@ -130,74 +148,29 @@ def _compute_dpt(
     root_idx : int
         Index of root cell.
     n_neighbors : int
-        Number of neighbors.
+        Number of neighbors for the kNN graph.
     n_dcs : int
-        Number of diffusion components to use.
+        Number of diffusion components.
 
     Returns
     -------
     np.ndarray
-        Pseudotime values.
+        Pseudotime values (inf for cells disconnected from the root).
     """
+    import anndata as ad
+    import scanpy as sc
+
     n_cells = data.shape[0]
-
-    # Build k-NN graph
-    nn = NearestNeighbors(n_neighbors=min(n_neighbors, n_cells - 1))
-    nn.fit(data)
-    distances, indices = nn.kneighbors(data)
-
-    # Compute adaptive bandwidth (local sigma)
-    sigma = distances[:, -1]  # Distance to k-th neighbor
-    sigma[sigma == 0] = 1e-10
-
-    # Build symmetric affinity matrix using Gaussian kernel
-    W = np.zeros((n_cells, n_cells))
-    for i in range(n_cells):
-        for j_idx, j in enumerate(indices[i]):
-            d = distances[i, j_idx]
-            # Use geometric mean of sigmas (adaptive bandwidth)
-            s = np.sqrt(sigma[i] * sigma[j])
-            W[i, j] = np.exp(-(d**2) / (2 * s**2))
-            W[j, i] = W[i, j]
-
-    # Normalize to get transition matrix (row-stochastic)
-    row_sums = W.sum(axis=1, keepdims=True)
-    row_sums[row_sums == 0] = 1
-    T = W / row_sums
-
-    # Compute diffusion components via eigendecomposition
-    # For symmetric normalization, use: T_sym = D^{-1/2} W D^{-1/2}
-    d_sqrt_inv = 1.0 / np.sqrt(row_sums.flatten() + 1e-10)
-    T_sym = d_sqrt_inv[:, None] * W * d_sqrt_inv[None, :]
-
-    try:
-        # Compute top eigenvectors
-        from scipy.sparse.linalg import eigsh
-
-        n_eigs = min(n_dcs + 1, n_cells - 2)
-        eigenvalues, eigenvectors = eigsh(T_sym, k=n_eigs, which="LM")
-
-        # Sort by eigenvalue (descending)
-        idx = np.argsort(eigenvalues)[::-1]
-        eigenvalues = eigenvalues[idx]
-        eigenvectors = eigenvectors[:, idx]
-
-        # Skip first eigenvector (trivial, all ones)
-        # Diffusion components are scaled eigenvectors
-        diffusion_components = eigenvectors[:, 1 : n_dcs + 1]
-
-        # DPT = Euclidean distance in diffusion component space from root
-        root_dc = diffusion_components[root_idx]
-        pseudotime = np.sqrt(((diffusion_components - root_dc) ** 2).sum(axis=1))
-
-    except Exception:
-        # Fallback to power iteration method
-        T_power = T.copy()
-        for _ in range(5):  # More steps for better approximation
-            T_power = T_power @ T
-        pseudotime = 1 - T_power[root_idx, :]
-
-    return np.asarray(pseudotime)
+    adata = ad.AnnData(np.zeros((n_cells, 1)))
+    adata.obsm["X_rep"] = data
+    sc.pp.neighbors(
+        adata, n_neighbors=max(2, min(n_neighbors, n_cells - 1)), use_rep="X_rep"
+    )
+    n_comps = max(2, min(n_dcs + 1, n_cells - 2))
+    sc.tl.diffmap(adata, n_comps=n_comps)
+    adata.uns["iroot"] = root_idx
+    sc.tl.dpt(adata, n_dcs=n_comps)
+    return np.asarray(adata.obs["dpt_pseudotime"], dtype=float)
 
 
 def _compute_principal_curve_pseudotime(data: np.ndarray) -> np.ndarray:
@@ -550,14 +523,9 @@ def trajectory_differential(
 
     df = pd.DataFrame(results)
 
-    # Adjust p-values (Benjamini-Hochberg)
+    # Benjamini-Hochberg (monotone step-up), NaN-aware
     if len(df) > 0:
-        from scipy.stats import rankdata
-
-        n = len(df)
-        ranked_pvals = rankdata(df["pvalue"])
-        df["padj"] = df["pvalue"] * n / ranked_pvals
-        df["padj"] = df["padj"].clip(upper=1.0)
+        df["padj"] = adjust_pvalues(df["pvalue"], method="fdr_bh")
 
     return df.sort_values("pvalue")
 

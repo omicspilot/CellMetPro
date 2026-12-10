@@ -324,3 +324,25 @@ class TestPredictSyntheticLethality:
         assert "gene1" in results.columns
         assert "gene2" in results.columns
         assert "synthetic_lethal" in results.columns
+
+
+class TestGPRAwarePerturbation:
+    def test_capacity_scale_respects_gpr(self):
+        from cellmetpro.analysis.perturbation import _reaction_capacity_scale
+
+        assert _reaction_capacity_scale("g1", "g1", 0.5) == pytest.approx(0.5)
+        # Complex: limited by the scaled subunit
+        assert _reaction_capacity_scale("g1 and g2", "g1", 0.5) == pytest.approx(0.5)
+        # Isozymes: the other one still contributes
+        assert _reaction_capacity_scale("g1 or g2", "g1", 0.5) == pytest.approx(0.75)
+        assert _reaction_capacity_scale("g1 or g2", "g1", 0.0) == pytest.approx(0.5)
+
+    def test_knockout_keeps_isozyme_reaction(self, simple_model):
+        """gene1 KO disables R1 (gene1) but not R3 (gene1 or gene4)."""
+        from cellmetpro.analysis.perturbation import simulate_expression_change
+
+        model = simple_model.copy()
+        model.objective = "R3"
+        fluxes = simulate_expression_change(model, "gene1", 0.01, method="threshold")
+        assert fluxes["R1"] == pytest.approx(0.0)
+        assert fluxes["R3"] > 0

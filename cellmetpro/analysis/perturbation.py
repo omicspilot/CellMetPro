@@ -25,6 +25,35 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _reaction_capacity_scale(rule: str, gene_id: str, gene_scale: float) -> float:
+    """Relative capacity of a reaction when one gene's level is scaled.
+
+    Evaluates the GPR with the perturbed gene at ``gene_scale`` and every other
+    gene at 1 (AND = min, OR = sum, as in COMPASS), relative to all genes at 1.
+    Halving one of two isozymes ("g1 or g2") gives 0.75, not 0.5; halving a
+    complex subunit ("g1 and g2") gives 0.5.
+    """
+    from cellmetpro.core.compass import ParsedGPR
+
+    parsed = ParsedGPR(rule)
+    if parsed.tree is None:
+        return 1.0
+    index = {g: i for i, g in enumerate(parsed.genes)}
+    baseline = np.ones((len(parsed.genes), 1))
+    perturbed = baseline.copy()
+    target = gene_id.upper()
+    if target in index:
+        perturbed[index[target]] = gene_scale
+    reference = parsed.evaluate(baseline, index, np.min, np.sum)[0]
+    value = parsed.evaluate(perturbed, index, np.min, np.sum)[0]
+    return float(value / reference) if reference > 0 else 1.0
+
+
+def _failed_fluxes(model: cobra.Model) -> pd.Series:
+    """Flux vector for a failed / infeasible solve: NaN, never fake zeros."""
+    return pd.Series(np.nan, index=[r.id for r in model.reactions])
+
+
 def simulate_expression_change(
     model: cobra.Model,
     gene_id: str,
@@ -84,28 +113,28 @@ def simulate_expression_change(
         try:
             return model.optimize().fluxes
         except Exception:
-            return pd.Series(0.0, index=[r.id for r in model.reactions])
+            return _failed_fluxes(model)
 
-    for rxn in associated_reactions:
-        # Get original bounds
-        lb, ub = rxn.lower_bound, rxn.upper_bound
+    if method == "linear":
+        gene_scale = fold_change
+    elif method == "log":
+        # Logarithmic scaling (softer effect)
+        gene_scale = np.log2(fold_change + 1) if fold_change > 0 else 0.0
+    elif method == "threshold":
+        # Binary: if fold_change < 0.1, knock out; otherwise keep
+        gene_scale = 0.0 if fold_change < 0.1 else 1.0
+    else:
+        raise ValueError(f"Unknown method: {method}")
 
-        if method == "linear":
-            # Scale bounds linearly
-            scale = fold_change
-        elif method == "log":
-            # Logarithmic scaling (softer effect)
-            scale = np.log2(fold_change + 1) / np.log2(2) if fold_change > 0 else 0
-        elif method == "threshold":
-            # Binary: if fold_change < 0.1, knock out; otherwise keep
-            scale = 0.0 if fold_change < 0.1 else 1.0
-        else:
-            raise ValueError(f"Unknown method: {method}")
-
-        # Apply scaling to bounds
-        if scale == 0:
-            rxn.knock_out()
-        else:
+    if gene_scale == 0:
+        # GPR-aware: only reactions that need this gene are disabled
+        gene.knock_out()
+    else:
+        for rxn in associated_reactions:
+            scale = _reaction_capacity_scale(
+                rxn.gene_reaction_rule, gene_id, gene_scale
+            )
+            lb, ub = rxn.lower_bound, rxn.upper_bound
             if lb < 0:  # Reversible or reverse-only
                 rxn.lower_bound = lb * scale
             if ub > 0:  # Forward-capable
@@ -118,10 +147,10 @@ def simulate_expression_change(
             return solution.fluxes
         else:
             logger.warning(f"Optimization status: {solution.status}")
-            return pd.Series(0.0, index=[r.id for r in model.reactions])
+            return _failed_fluxes(model)
     except Exception as e:
         logger.error(f"Optimization failed: {e}")
-        return pd.Series(0.0, index=[r.id for r in model.reactions])
+        return _failed_fluxes(model)
 
 
 def multi_knockout(
@@ -176,10 +205,10 @@ def multi_knockout(
             if solution.status == "optimal":
                 return solution.fluxes
             else:
-                return pd.Series(0.0, index=[r.id for r in model.reactions])
+                return _failed_fluxes(model)
         except Exception as e:
             logger.error(f"Optimization failed: {e}")
-            return pd.Series(0.0, index=[r.id for r in model.reactions])
+            return _failed_fluxes(model)
 
     elif method == "sequential":
         results = {}
@@ -198,13 +227,9 @@ def multi_knockout(
                 if solution.status == "optimal":
                     results[f"KO_{i + 1}_{gene_id}"] = solution.fluxes
                 else:
-                    results[f"KO_{i + 1}_{gene_id}"] = pd.Series(
-                        0.0, index=[r.id for r in model.reactions]
-                    )
+                    results[f"KO_{i + 1}_{gene_id}"] = _failed_fluxes(model)
             except Exception:
-                results[f"KO_{i + 1}_{gene_id}"] = pd.Series(
-                    0.0, index=[r.id for r in model.reactions]
-                )
+                results[f"KO_{i + 1}_{gene_id}"] = _failed_fluxes(model)
 
         if return_intermediate:
             return pd.DataFrame(results)
@@ -213,7 +238,7 @@ def multi_knockout(
             last_key = list(results.keys())[-1] if results else None
             if last_key:
                 return results[last_key]
-            return pd.Series(0.0, index=[r.id for r in model.reactions])
+            return _failed_fluxes(model)
 
     elif method == "individual":
         results = {}
@@ -235,9 +260,7 @@ def multi_knockout(
                 if solution.status == "optimal":
                     results[f"KO_{gene_id}"] = solution.fluxes
                 else:
-                    results[f"KO_{gene_id}"] = pd.Series(
-                        0.0, index=[r.id for r in model.reactions]
-                    )
+                    results[f"KO_{gene_id}"] = _failed_fluxes(model)
             except KeyError:
                 logger.warning(f"Gene '{gene_id}' not found")
             except Exception as e:

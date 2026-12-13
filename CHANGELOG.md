@@ -85,6 +85,9 @@ produced by earlier versions should be regenerated.
   matches differ from the model only in letter case (likely species mismatch).
 - `run --solver {auto,highs,glpk,cplex,gurobi}`; the solver used is recorded
   in `config.json` and the result config.
+- `cellmetpro app` command and `cellmetpro[app]` extra (Shiny, SQLAlchemy,
+  Alembic, Pydantic): starts the graphical app in the browser (placeholder
+  page for now; see `context/ROADMAP.md`).
 - Progress protocol (`cellmetpro.core.progress`): `CompassScorer(...,
   progress=callback)` / `run_compass(progress=...)` receive
   `ProgressEvent(step, done, total)`; terminal bars are now one adapter

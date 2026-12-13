@@ -77,6 +77,7 @@ Examples:
   cellmetpro report results/ -o my_report.html
   cellmetpro batch-correct scores.csv batches.csv --method harmony
   cellmetpro trajectory scores.csv --compute-velocity --differential
+  cellmetpro app
   cellmetpro dashboard results/
 """,
     )
@@ -269,6 +270,44 @@ Examples:
         choices=["csv", "parquet", "h5ad"],
         default="csv",
         help="Output file format (default: csv)",
+    )
+
+    # App command
+    app_parser = subparsers.add_parser(
+        "app",
+        help="Launch the CellMetPro app in your browser",
+        description="Start the CellMetPro graphical app (needs cellmetpro[app])",
+        formatter_class=RichHelpFormatter,
+    )
+    app_parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Interface to bind (default: 127.0.0.1, this machine only). Other "
+        "values expose the app, which has no authentication, to the network",
+    )
+    app_parser.add_argument(
+        "--port", type=int, default=8000, help="Port (default: 8000)"
+    )
+    app_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Directory for projects, database and logs (default: ~/.cellmetpro)",
+    )
+    browser = app_parser.add_mutually_exclusive_group()
+    browser.add_argument(
+        "--open-browser",
+        dest="open_browser",
+        action="store_true",
+        default=True,
+        help="Open the app in the default browser (default)",
+    )
+    browser.add_argument(
+        "--no-browser",
+        dest="open_browser",
+        action="store_false",
+        help="Do not open a browser (e.g. on a server)",
     )
 
     # Dashboard command
@@ -896,6 +935,45 @@ def run_analysis(args: argparse.Namespace) -> int:
         logger.info(f"  - uptake_scores.{args.output_format}")
         logger.info(f"  - secretion_scores.{args.output_format}")
 
+    return 0
+
+
+def run_app(args: argparse.Namespace) -> int:
+    """Launch the graphical app.
+
+    The app is imported here, not at module level, so the CLI and library
+    never load it (or Shiny) unless this command runs.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed command-line arguments.
+
+    Returns
+    -------
+    int
+        Exit code (0 for success).
+    """
+    from cellmetpro.app.launcher import missing_app_dependencies, serve
+
+    missing = missing_app_dependencies()
+    if missing:
+        logger.error(
+            f"The app needs extra packages ({', '.join(missing)}). Install them "
+            f'with: pip install "cellmetpro[app]"'
+        )
+        return 1
+
+    try:
+        serve(
+            host=args.host,
+            port=args.port,
+            data_dir=args.data_dir,
+            open_browser=args.open_browser,
+        )
+    except ValueError as exc:
+        logger.error(str(exc))
+        return 1
     return 0
 
 
@@ -1968,6 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "run":
             return run_analysis(args)
+        elif args.command == "app":
+            return run_app(args)
         elif args.command == "dashboard":
             return run_dashboard(args)
         elif args.command == "info":

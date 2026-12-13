@@ -19,11 +19,17 @@ Steps are tackled in order. Check items off as they're completed.
 - [ ] **0.2** — Realistic COMPASS benchmark: genome-scale model, about 5k and 50k cells, record
   runtime and peak memory against `n_processes`. Results set the app's defaults and the
   expectations shown in the UI
-- [ ] **0.3** — Packaging: `[app]` extra in `pyproject.toml` (shiny, shinywidgets, sqlalchemy,
+- [x] **0.3** — Packaging: `[app]` extra in `pyproject.toml` (shiny, shinywidgets, sqlalchemy,
   alembic, pydantic), mypy strict override for `cellmetpro.app.*`, import-linter contracts
   (library ↛ app, engine ↛ shiny)
-- [ ] **0.4** — `cellmetpro app` CLI subcommand: lazy import, clear message when the extra is
+  *Done 2026-12-13:* `all` includes `app`; mypy `strict` is global-only, so the strict flags are
+  listed one by one in the override; `lint-imports` runs in the CI lint job; CI test and
+  type-check jobs install `[dev,app]`; package skeleton `cellmetpro/app/{engine,ui}`
+- [x] **0.4** — `cellmetpro app` CLI subcommand: lazy import, clear message when the extra is
   missing, flags `--host --port --data-dir --open-browser/--no-browser`
+  *Done 2026-12-13:* minimal `app/launcher.py::serve` (port check, non-loopback warning, data
+  dir creation, `shiny.run_app`) and a placeholder page in `app/ui/app.py`. Lock file, free
+  port and "open browser when ready" are left to 2.1; env-var precedence to 1.1
 
 ---
 

@@ -47,6 +47,12 @@ from .preprocessing import (
     normalize_expression,
     to_dataframe,
 )
+from .progress import (
+    ProgressCallback,
+    ProgressEvent,
+    RichProgress,
+    null_progress,
+)
 
 __all__ = [
     # COMPASS
@@ -54,6 +60,11 @@ __all__ = [
     "CompassResult",
     "CompassScorer",
     "run_compass",
+    # Progress
+    "ProgressCallback",
+    "ProgressEvent",
+    "RichProgress",
+    "null_progress",
     # Gene identifiers
     "load_gene_map",
     "map_gene_ids",

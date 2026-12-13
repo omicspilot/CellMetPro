@@ -51,6 +51,15 @@ dev = [
     "black==25.12.0",
     "ruff>=0.1",
     "mypy>=1.0",
+    "import-linter>=2.0",  # layering contracts, see [tool.importlinter]
+]
+app = [
+    # Graphical app (`cellmetpro app`), see context/CONTEXT.md
+    "shiny>=1.0",
+    "shinywidgets>=0.3",
+    "sqlalchemy>=2.0",
+    "alembic>=1.13",
+    "pydantic>=2.0",
 ]
 dashboard = [
     "streamlit>=1.28",
@@ -59,7 +68,7 @@ seurat = [
     "rpy2>=3.5",  # For loading Seurat objects from R
 ]
 all = [
-    "cellmetpro[dev,dashboard,seurat]",
+    "cellmetpro[dev,app,dashboard,seurat]",
 ]
 
 [project.scripts]
@@ -104,6 +113,47 @@ python_version = "3.10"
 warn_return_any = true
 warn_unused_configs = true
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# The app is new code: hold it to the strict bar from the start. `strict`
+# itself is global-only in mypy, so its per-module flags are listed instead.
+module = ["cellmetpro.app", "cellmetpro.app.*"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_untyped_calls = true
+disallow_untyped_decorators = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+check_untyped_defs = true
+no_implicit_reexport = true
+strict_equality = true
+warn_unused_ignores = true
+warn_return_any = true
+
+[tool.importlinter]
+root_packages = ["cellmetpro"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "The library never imports the app"
+type = "forbidden"
+source_modules = [
+    "cellmetpro.core",
+    "cellmetpro.analysis",
+    "cellmetpro.visualization",
+    "cellmetpro.reporting",
+    "cellmetpro.data",
+    "cellmetpro.models",
+    "cellmetpro.io",
+]
+forbidden_modules = ["cellmetpro.app"]
+# cellmetpro.cli is exempt: `cellmetpro app` imports the launcher lazily
+
+[[tool.importlinter.contracts]]
+name = "The engine never imports Shiny"
+type = "forbidden"
+source_modules = ["cellmetpro.app.engine"]
+forbidden_modules = ["shiny", "shinywidgets", "cellmetpro.app.ui"]
 
 [tool.coverage.run]
 source = ["cellmetpro"]

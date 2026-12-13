@@ -16,9 +16,12 @@ Steps are tackled in order. Check items off as they're completed.
   `exchange`; callback passed as `CompassScorer(..., progress=)` / `run_compass(progress=)`,
   never in `CompassConfig`; parent-process only; callback exceptions propagate, built-in
   adapters swallow theirs
-- [ ] **0.2** — Realistic COMPASS benchmark: genome-scale model, about 5k and 50k cells, record
+- [x] **0.2** — Realistic COMPASS benchmark: genome-scale model, about 5k and 50k cells, record
   runtime and peak memory against `n_processes`. Results set the app's defaults and the
-  expectations shown in the UI
+  expectations shown in the UI.
+  *Done 2026-12-13 (Mouse-GEM, HiGHS, sampled reactions, extrapolated):* see
+  `benchmarks/BENCHMARK_RESULTS.md`. 0.32 s/LP/core, scaling plateaus at the performance-core
+  count, about 1.3 GB + 0.85 GB per worker; 5k cells ≈ 20 h with default microclustering
 - [x] **0.3** — Packaging: `[app]` extra in `pyproject.toml` (shiny, shinywidgets, sqlalchemy,
   alembic, pydantic), mypy strict override for `cellmetpro.app.*`, import-linter contracts
   (library ↛ app, engine ↛ shiny)

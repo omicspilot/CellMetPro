@@ -40,14 +40,18 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
-from rich.progress import (
-    BarColumn,
-    Progress,
-    SpinnerColumn,
-    TaskProgressColumn,
-    TextColumn,
-)
 from scipy.sparse import issparse
+
+from .progress import (
+    STEP_CELLS,
+    STEP_EXCHANGE,
+    STEP_MAX_FLUXES,
+    ProgressCallback,
+    ProgressEvent,
+    RichProgress,
+    close_progress,
+    null_progress,
+)
 
 if TYPE_CHECKING:
     import anndata as ad
@@ -113,7 +117,8 @@ class CompassConfig:
     precompute_gpr : bool
         Deprecated, no effect: GPR rules are always parsed once.
     show_progress : bool
-        Whether to show progress bars for long-running operations.
+        Show terminal progress bars when no ``progress`` callback is given
+        to :class:`CompassScorer`.
     """
 
     beta: float = BETA
@@ -493,16 +498,6 @@ def _score_batch_worker(
     }
 
 
-def _progress() -> Progress:
-    return Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        TaskProgressColumn(),
-        transient=True,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Results and scorer
 # ---------------------------------------------------------------------------
@@ -549,6 +544,11 @@ class CompassScorer:
         log-transformed). DataFrame: genes x cells; AnnData: cells x genes.
     config : CompassConfig, optional
         Configuration parameters for the algorithm.
+    progress : callable, optional
+        Called with a :class:`~cellmetpro.core.progress.ProgressEvent` as
+        work advances (steps ``"max_fluxes"``, ``"cells"``, ``"exchange"``),
+        in this process only. Exceptions it raises stop the run. Default:
+        terminal bars if ``config.show_progress``, else nothing.
 
     Examples
     --------
@@ -565,8 +565,17 @@ class CompassScorer:
         model: cobra.Model,
         gene_expression: pd.DataFrame | ad.AnnData,
         config: CompassConfig | None = None,
+        progress: ProgressCallback | None = None,
     ) -> None:
         self.config = config or CompassConfig()
+        # A runtime concern, not science: kept out of CompassConfig, which is
+        # serialized with the results.
+        self._owns_progress = progress is None and self.config.show_progress
+        self._progress: ProgressCallback = (
+            progress
+            if progress is not None
+            else RichProgress() if self.config.show_progress else null_progress
+        )
         if not self.config.cache_max_fluxes or not self.config.precompute_gpr:
             warnings.warn(
                 "CompassConfig.cache_max_fluxes and precompute_gpr are deprecated "
@@ -962,37 +971,42 @@ class CompassScorer:
         if not todo:
             return
 
-        def compute(d: Direction) -> None:
+        for i, d in enumerate(todo, 1):
             self._max_flux_cache[d.score_id] = _max_direction_flux(model, d)
-
-        if self.config.show_progress:
-            with _progress() as progress:
-                task = progress.add_task("Computing max fluxes...", total=len(todo))
-                for d in todo:
-                    compute(d)
-                    progress.update(task, advance=1)
-        else:
-            for d in todo:
-                compute(d)
+            self._progress(ProgressEvent(STEP_MAX_FLUXES, i, len(todo)))
 
         n_blocked = sum(self._max_flux_cache[d.score_id] == 0.0 for d in todo)
         logger.info(f"Max fluxes: {len(todo)} directions, {n_blocked} blocked")
 
     def _run_lp(
-        self, penalties: pd.DataFrame, directions: list[Direction]
+        self,
+        penalties: pd.DataFrame,
+        directions: list[Direction],
+        step: str = STEP_CELLS,
     ) -> pd.DataFrame:
-        """Score ``directions`` for every cell; returns directions x cells."""
+        """Score ``directions`` for every cell; returns directions x cells.
+
+        Progress is reported as ``"max_fluxes"`` then ``step`` (one unit per
+        cell).
+        """
         missing = set(self.cell_names) - set(penalties.columns)
         if missing:
             raise ValueError(f"Penalties are missing {len(missing)} cells")
 
-        self._precompute_max_fluxes(self.model, directions)
-        max_fluxes = {d.score_id: self._max_flux_cache[d.score_id] for d in directions}
-
-        if self.config.n_processes > 1 and len(self.cell_names) > 1:
-            scores = self._run_lp_parallel(penalties, directions, max_fluxes)
-        else:
-            scores = self._run_lp_sequential(penalties, directions, max_fluxes)
+        try:
+            self._precompute_max_fluxes(self.model, directions)
+            max_fluxes = {
+                d.score_id: self._max_flux_cache[d.score_id] for d in directions
+            }
+            if self.config.n_processes > 1 and len(self.cell_names) > 1:
+                scores = self._run_lp_parallel(penalties, directions, max_fluxes, step)
+            else:
+                scores = self._run_lp_sequential(
+                    penalties, directions, max_fluxes, step
+                )
+        finally:
+            if self._owns_progress:  # never close a caller's callback
+                close_progress(self._progress)
 
         # Restore input cell order: parallel batches complete in arbitrary order
         index = [d.score_id for d in directions]
@@ -1003,11 +1017,14 @@ class CompassScorer:
         penalties: pd.DataFrame,
         directions: list[Direction],
         max_fluxes: dict[str, float],
+        step: str = STEP_CELLS,
     ) -> dict[str, dict[str, float]]:
         model = self.model.copy()
         scores: dict[str, dict[str, float]] = {}
+        n_cells = len(self.cell_names)
+        log_every = self.config.batch_size or n_cells
 
-        def run(cell: str) -> None:
+        for i, cell in enumerate(self.cell_names, 1):
             scores[cell] = _score_cell(
                 model,
                 penalties[cell].to_dict(),
@@ -1015,24 +1032,9 @@ class CompassScorer:
                 max_fluxes,
                 self.config.beta,
             )
-
-        if self.config.show_progress:
-            with _progress() as progress:
-                task = progress.add_task(
-                    "Optimizing cells...", total=len(self.cell_names)
-                )
-                for cell in self.cell_names:
-                    run(cell)
-                    progress.update(task, advance=1)
-        else:
-            batch = self.config.batch_size or len(self.cell_names)
-            for start in range(0, len(self.cell_names), batch):
-                end = min(start + batch, len(self.cell_names))
-                logger.info(
-                    f"Processing cells {start + 1}-{end}/{len(self.cell_names)}"
-                )
-                for cell in self.cell_names[start:end]:
-                    run(cell)
+            self._progress(ProgressEvent(step, i, n_cells))
+            if i % log_every == 0 or i == n_cells:
+                logger.info(f"Scored {i}/{n_cells} cells")
         return scores
 
     def _run_lp_parallel(
@@ -1040,6 +1042,7 @@ class CompassScorer:
         penalties: pd.DataFrame,
         directions: list[Direction],
         max_fluxes: dict[str, float],
+        step: str = STEP_CELLS,
     ) -> dict[str, dict[str, float]]:
         import cobra
 
@@ -1070,27 +1073,18 @@ class CompassScorer:
                 for batch in batches
             }
 
-            progress = _progress() if self.config.show_progress else None
-            task = (
-                progress.add_task("Optimizing cells (parallel)...", total=n_cells)
-                if progress
-                else None
-            )
-            if progress:
-                progress.start()
-            try:
-                for future in as_completed(futures):
-                    batch = futures[future]
-                    try:
-                        scores.update(future.result())
-                    except Exception as exc:
-                        logger.error(f"Batch of {len(batch)} cells failed: {exc}")
-                        scores.update({cell: dict(nan_scores) for cell in batch})
-                    if progress and task is not None:
-                        progress.update(task, advance=len(batch))
-            finally:
-                if progress:
-                    progress.stop()
+            # Progress is reported here, in the parent process, as batches
+            # finish: the callback is never sent to workers (may not pickle).
+            done = 0
+            for future in as_completed(futures):
+                batch = futures[future]
+                try:
+                    scores.update(future.result())
+                except Exception as exc:
+                    logger.error(f"Batch of {len(batch)} cells failed: {exc}")
+                    scores.update({cell: dict(nan_scores) for cell in batch})
+                done += len(batch)
+                self._progress(ProgressEvent(step, done, n_cells))
         return scores
 
     def optimize_reactions(self, penalties: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -1126,7 +1120,7 @@ class CompassScorer:
         logger.info("Computing exchange (uptake / secretion) scores...")
         metabolites, uptake, secretion = self._exchange_directions()
         directions = list(uptake.values()) + list(secretion.values())
-        scores = self._run_lp(penalties, directions)
+        scores = self._run_lp(penalties, directions, step=STEP_EXCHANGE)
 
         def by_metabolite(mapping: dict[str, Direction]) -> pd.DataFrame:
             frame = scores.loc[[d.score_id for d in mapping.values()]]
@@ -1171,6 +1165,7 @@ def run_compass(
     expression: pd.DataFrame | ad.AnnData,
     config: CompassConfig | None = None,
     compute_exchange: bool = False,
+    progress: ProgressCallback | None = None,
 ) -> CompassResult:
     """Run COMPASS analysis on gene expression data.
 
@@ -1185,6 +1180,10 @@ def run_compass(
         Algorithm configuration.
     compute_exchange : bool, default=False
         Whether to compute exchange reaction scores.
+    progress : callable, optional
+        Receives :class:`~cellmetpro.core.progress.ProgressEvent` updates
+        (see :mod:`cellmetpro.core.progress`). Default: terminal bars if
+        ``config.show_progress``, else nothing.
 
     Returns
     -------
@@ -1199,5 +1198,5 @@ def run_compass(
     >>> result = run_compass(model, expression_cp10k)
     >>> print(result.reaction_scores.head())
     """
-    scorer = CompassScorer(model, expression, config)
+    scorer = CompassScorer(model, expression, config, progress=progress)
     return scorer.score(compute_exchange=compute_exchange)

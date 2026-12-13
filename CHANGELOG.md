@@ -85,6 +85,10 @@ produced by earlier versions should be regenerated.
   matches differ from the model only in letter case (likely species mismatch).
 - `run --solver {auto,highs,glpk,cplex,gurobi}`; the solver used is recorded
   in `config.json` and the result config.
+- Progress protocol (`cellmetpro.core.progress`): `CompassScorer(...,
+  progress=callback)` / `run_compass(progress=...)` receive
+  `ProgressEvent(step, done, total)`; terminal bars are now one adapter
+  (`RichProgress`), selected by `show_progress` as before.
 - Optional reaction selection to cut run time (`CompassConfig.select_subsystems`
   / `select_reactions`, CLI `run --subsystems` / `--reactions-file`); the LP
   still uses the whole model, default remains all reactions.

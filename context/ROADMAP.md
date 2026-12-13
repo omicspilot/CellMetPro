@@ -9,9 +9,13 @@ Steps are tackled in order. Check items off as they're completed.
 
 > The minimum the library needs before an app can sit on top of it.
 
-- [ ] **0.1** — Progress protocol: `cellmetpro/core/progress.py` (callback: step, done, total).
+- [x] **0.1** — Progress protocol: `cellmetpro/core/progress.py` (callback: step, done, total).
   COMPASS and other long operations report through it. The CLI keeps `rich` through an adapter,
-  and `show_progress` behavior stays unchanged for existing users
+  and `show_progress` behavior stays unchanged for existing users.
+  *Done 2026-12-13:* `ProgressEvent(step, done, total)`; steps `max_fluxes`, `cells`,
+  `exchange`; callback passed as `CompassScorer(..., progress=)` / `run_compass(progress=)`,
+  never in `CompassConfig`; parent-process only; callback exceptions propagate, built-in
+  adapters swallow theirs
 - [ ] **0.2** — Realistic COMPASS benchmark: genome-scale model, about 5k and 50k cells, record
   runtime and peak memory against `n_processes`. Results set the app's defaults and the
   expectations shown in the UI

@@ -84,6 +84,15 @@ Issues = "https://github.com/omicspilot/CellMetPro/issues"
 where = ["."]
 include = ["cellmetpro*"]
 
+[tool.setuptools.package-data]
+# Alembic migrations are not a Python package: list them or they are left out
+# of the wheel and the app cannot create its database.
+"cellmetpro.app.engine" = [
+    "migrations/*.py",
+    "migrations/script.py.mako",
+    "migrations/versions/*.py",
+]
+
 [tool.black]
 line-length = 88
 target-version = ["py310", "py311"]

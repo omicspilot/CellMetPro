@@ -279,21 +279,35 @@ Examples:
         description="Start the CellMetPro graphical app (needs cellmetpro[app])",
         formatter_class=RichHelpFormatter,
     )
+    # Defaults are None so CELLMETPRO_* environment variables can apply
+    # (precedence: flag > environment > default, see app/engine/config.py)
     app_parser.add_argument(
         "--host",
         type=str,
-        default="127.0.0.1",
-        help="Interface to bind (default: 127.0.0.1, this machine only). Other "
-        "values expose the app, which has no authentication, to the network",
+        default=None,
+        help="Interface to bind (default: $CELLMETPRO_HOST or 127.0.0.1, this "
+        "machine only). Other values expose the app, which has no "
+        "authentication, to the network",
     )
     app_parser.add_argument(
-        "--port", type=int, default=8000, help="Port (default: 8000)"
+        "--port",
+        type=int,
+        default=None,
+        help="Port (default: $CELLMETPRO_PORT or 8000)",
     )
     app_parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
-        help="Directory for projects, database and logs (default: ~/.cellmetpro)",
+        help="Directory for projects, database and logs (default: "
+        "$CELLMETPRO_DATA_DIR or ~/.cellmetpro)",
+    )
+    app_parser.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="Jobs allowed to run at once (default: $CELLMETPRO_MAX_JOBS or 1; "
+        "one COMPASS job already uses all performance cores)",
     )
     browser = app_parser.add_mutually_exclusive_group()
     browser.add_argument(
@@ -964,16 +978,19 @@ def run_app(args: argparse.Namespace) -> int:
         )
         return 1
 
+    from cellmetpro.app.engine.config import ConfigError, load_config
+
     try:
-        serve(
+        config = load_config(
+            data_dir=args.data_dir,
             host=args.host,
             port=args.port,
-            data_dir=args.data_dir,
-            open_browser=args.open_browser,
+            max_concurrent_jobs=args.max_jobs,
         )
-    except ValueError as exc:
+    except ConfigError as exc:
         logger.error(str(exc))
         return 1
+    serve(config, open_browser=args.open_browser)
     return 0
 
 

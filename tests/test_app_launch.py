@@ -8,13 +8,20 @@ from pathlib import Path
 import pytest
 
 from cellmetpro.app import launcher
+from cellmetpro.app.engine.config import load_config
 from cellmetpro.cli import create_parser, main
 
 
 class TestAppParser:
-    def test_defaults(self):
+    def test_defaults_are_unset(self):
+        """None, so environment variables can apply (flag > env > default)."""
         args = create_parser().parse_args(["app"])
-        assert (args.host, args.port, args.data_dir) == ("127.0.0.1", 8000, None)
+        assert (args.host, args.port, args.data_dir, args.max_jobs) == (
+            None,
+            None,
+            None,
+            None,
+        )
         assert args.open_browser is True
 
     def test_flags(self):
@@ -39,24 +46,45 @@ class TestAppCommand:
             assert main(["app"]) == 1
         assert "cellmetpro[app]" in caplog.text
 
-    def test_passes_options_to_serve(self, monkeypatch, tmp_path):
+    def test_passes_resolved_config_to_serve(self, monkeypatch, tmp_path):
         calls = {}
         monkeypatch.setattr(launcher, "missing_app_dependencies", lambda: [])
-        monkeypatch.setattr(launcher, "serve", lambda **kw: calls.update(kw))
+        monkeypatch.setattr(
+            launcher,
+            "serve",
+            lambda config, open_browser: calls.update(c=config, b=open_browser),
+        )
+        monkeypatch.setenv("CELLMETPRO_HOST", "localhost")
         code = main(
-            ["app", "--port", "8123", "--data-dir", str(tmp_path), "--no-browser"]
+            [
+                "app",
+                "--port",
+                "8123",
+                "--data-dir",
+                str(tmp_path),
+                "--max-jobs",
+                "2",
+                "--no-browser",
+            ]
         )
         assert code == 0
-        assert calls == {
-            "host": "127.0.0.1",
-            "port": 8123,
-            "data_dir": tmp_path,
-            "open_browser": False,
-        }
+        config = calls["c"]
+        assert (config.host, config.port, config.max_concurrent_jobs) == (
+            "localhost",  # from the environment: no flag given
+            8123,
+            2,
+        )
+        assert config.data_dir == tmp_path.resolve()
+        assert calls["b"] is False
 
     def test_invalid_port_exit_code(self, monkeypatch):
         monkeypatch.setattr(launcher, "missing_app_dependencies", lambda: [])
         assert main(["app", "--port", "0"]) == 1
+
+    def test_invalid_env_exit_code(self, monkeypatch):
+        monkeypatch.setattr(launcher, "missing_app_dependencies", lambda: [])
+        monkeypatch.setenv("CELLMETPRO_PORT", "eighty")
+        assert main(["app"]) == 1
 
 
 class TestServe:
@@ -69,10 +97,11 @@ class TestServe:
         monkeypatch.setattr(shiny, "run_app", lambda app, **kw: calls.update(kw))
         return calls
 
-    def test_creates_data_dir_and_runs(self, fake_run_app, tmp_path):
-        data_dir = tmp_path / "nested" / "data"
-        launcher.serve(port=8001, data_dir=data_dir, open_browser=False)
-        assert data_dir.is_dir()
+    def test_creates_data_dir_db_and_runs(self, fake_run_app, tmp_path):
+        config = load_config(data_dir=tmp_path / "nested" / "data", port=8001, env={})
+        launcher.serve(config, open_browser=False)
+        assert config.db_path.is_file()
+        assert config.projects_dir.is_dir() and config.logs_dir.is_dir()
         assert fake_run_app == {
             "host": "127.0.0.1",
             "port": 8001,
@@ -80,8 +109,9 @@ class TestServe:
         }
 
     def test_non_loopback_warns(self, fake_run_app, tmp_path, caplog):
+        config = load_config(data_dir=tmp_path, host="0.0.0.0", env={})
         with caplog.at_level(logging.WARNING):
-            launcher.serve(host="0.0.0.0", data_dir=tmp_path, open_browser=False)
+            launcher.serve(config, open_browser=False)
         assert "no authentication" in caplog.text
 
     @pytest.mark.parametrize(
@@ -105,7 +135,7 @@ def test_create_app(tmp_path):
 
     from cellmetpro.app.ui.app import create_app
 
-    assert isinstance(create_app(tmp_path), App)
+    assert isinstance(create_app(load_config(data_dir=tmp_path, env={})), App)
 
 
 def test_library_import_does_not_load_app():

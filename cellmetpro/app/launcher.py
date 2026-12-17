@@ -1,22 +1,18 @@
 """Start the CellMetPro app server (``cellmetpro app``).
 
-Roadmap 0.4 scope: validate options, prepare the data directory, serve the
-Shiny app. Single-instance locking, free-port selection and opening the
-browser only once the server answers come with roadmap step 2.1; the
-precedence of CLI flags over environment variables comes with step 1.1.
+Settings come from :func:`cellmetpro.app.engine.config.load_config` (flags >
+environment > defaults). Single-instance locking, free-port selection and
+opening the browser only once the server answers come with roadmap step 2.1.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import logging
-from pathlib import Path
+
+from cellmetpro.app.engine.config import AppConfig
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8000
-DEFAULT_DATA_DIR = Path.home() / ".cellmetpro"
 
 #: Modules the ``[app]`` extra provides; checked before importing the UI.
 REQUIRED_MODULES = ("shiny", "shinywidgets", "sqlalchemy", "alembic", "pydantic")
@@ -39,41 +35,40 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def serve(
-    host: str = DEFAULT_HOST,
-    port: int = DEFAULT_PORT,
-    data_dir: Path | None = None,
-    open_browser: bool = True,
-) -> None:
-    """Serve the app until interrupted.
+def serve(config: AppConfig, open_browser: bool = True) -> None:
+    """Prepare the data directory and database, then serve until interrupted.
 
     Parameters
     ----------
-    host : str
-        Interface to bind. Anything but loopback exposes the app, which has
-        no authentication and can browse the filesystem, to the network.
-    port : int
-        TCP port.
-    data_dir : Path, optional
-        Where projects, the database and logs live (default ``~/.cellmetpro``).
+    config : AppConfig
+        Resolved settings. A host other than loopback exposes the app, which
+        has no authentication and can browse the filesystem, to the network.
     open_browser : bool
         Open the default browser on the app.
     """
-    if not 0 < port < 65536:
-        raise ValueError(f"Invalid port: {port}")
-    if not is_loopback(host):
+    if not is_loopback(config.host):
         logger.warning(
-            f"Binding to {host}: the app has no authentication and its file "
-            f"browser exposes this machine's files to anyone who can reach it."
+            f"Binding to {config.host}: the app has no authentication and its "
+            f"file browser exposes this machine's files to anyone who can reach it."
         )
 
-    data_dir = (data_dir or DEFAULT_DATA_DIR).expanduser().resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    logger.info(f"Data directory: {data_dir}")
+    from cellmetpro.app.engine.db import init_db
+
+    config.ensure_dirs()
+    init_db(config)
+    logger.info(f"Data directory: {config.data_dir}")
 
     from shiny import run_app
 
+    if run_app is None:  # shiny's in-browser (Pyodide) build has no server
+        raise RuntimeError("This Shiny build cannot run a server")
+
     from cellmetpro.app.ui.app import create_app
 
-    logger.info(f"Serving CellMetPro on http://{host}:{port}")
-    run_app(create_app(data_dir), host=host, port=port, launch_browser=open_browser)
+    logger.info(f"Serving CellMetPro on http://{config.host}:{config.port}")
+    run_app(
+        create_app(config),
+        host=config.host,
+        port=config.port,
+        launch_browser=open_browser,
+    )

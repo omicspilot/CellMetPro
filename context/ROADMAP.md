@@ -40,11 +40,22 @@ Steps are tackled in order. Check items off as they're completed.
 
 > The real product. Fully testable without a browser.
 
-- [ ] **1.1** — Config: data dir, host, port, max concurrent jobs. Precedence: CLI flags > env >
-  defaults. No hardcoded paths
-- [ ] **1.2** — DB layer: sync SQLAlchemy 2.x, SQLite in WAL mode, Alembic, first migration
-- [ ] **1.3** — Models ported from `cellmetpro-ui`: Project, File, Job + enums. Job gains
-  `params`, `cellmetpro_version`, `pid`, and the `cancelled` status
+- [x] **1.1** — Config: data dir, host, port, max concurrent jobs. Precedence: CLI flags > env >
+  defaults. No hardcoded paths.
+  *Done 2026-12-17:* frozen `AppConfig` + `load_config()` (env injectable for tests),
+  `CELLMETPRO_{DATA_DIR,HOST,PORT,MAX_JOBS}`; plain dataclass, no pydantic-settings dependency;
+  CLI `app` flags default to `None` so env applies; new `--max-jobs`
+- [x] **1.2** — DB layer: sync SQLAlchemy 2.x, SQLite in WAL mode, Alembic, first migration.
+  *Done 2026-12-17:* pragmas per connection (WAL, foreign_keys, busy_timeout, synchronous=NORMAL);
+  schema only via migrations (`init_db` = upgrade head), never `create_all`; Alembic configured in
+  code (no alembic.ini), batch mode for SQLite; migrations shipped via `package-data`; a test fails
+  if models drift from migrations
+- [x] **1.3** — Models ported from `cellmetpro-ui`: Project, File, Job + enums. Job gains
+  `params`, `cellmetpro_version`, `pid`, and the `cancelled` status.
+  *Done 2026-12-17:* also `started_at` / `finished_at`, progress as `step` + `progress_done` /
+  `progress_total` (the 0.1 protocol); enums stored as values without DB constraint; aware-UTC
+  `UTCDateTime`; ids assigned at construction; new file/analysis types (metabolic model, gene
+  map, perturbation, batch correction)
 - [ ] **1.4** — Projects service: CRUD, trash, restore, permanent delete (cascade)
 - [ ] **1.5** — Files service: register by path (resolve, exists, extension allowlist),
   `file_type`, status re-check, smart delete, provenance via `job_id`. Never modify inputs
